@@ -794,3 +794,123 @@ settings alone only on the operator's word after Phase 1 evidence
 (Phase 2), with Ollama's build kept installed as the instant
 rollback. Non-goals: moving brain/utility/coder, multi-model
 Strata serving, Jarvis's Strata, embeddings through Strata.
+
+## 25. Engine groups — one resident engine per GPU (specified 2026-11-29)
+
+Motivation: Anton's 8GB card holds exactly one big engine at a
+time. Measured 2026-11-29: llama-server serving qwen3-coder:30b
+resident uses 7,610 MiB, and while it is resident Ollama cannot
+load any model at all (a brain request never loaded, zero
+tokens). Ollama serving its models likewise leaves no room for
+the 30B. Any two-engine setup on this card therefore needs a
+mutex: one resident engine, swapped on demand. (Same failure
+shape as the November PolyStrata coexistence incident; this
+section is the general fix.) llama.cpp also won the coder
+benchmark the same night: 33.6 tok/s against Ollama's 28.3 on
+the identical blob and prompt.
+
+25.1 A backend may declare `group: <name>`. Backends sharing a
+group name share one physical GPU resource. Within a group, at
+most one backend is resident at a time. Gondola tracks residency
+per group in memory (not persisted; see 25.6). A backend outside
+any group is unaffected.
+
+25.2 When a request targets a grouped backend that is not the
+group's resident, gondola first runs an ensure step: it takes
+the group's swap lock (one swap at a time per group; requests
+for the group queue behind it), calls the group's agent
+`POST /switch {"to": "<agent_name>"}` (see 25.4), waits for it
+to report ready, marks the backend resident, and only then
+routes the request. A grouped request holds the group lock for
+its whole duration, so the resident engine is never swapped
+away mid-generation. Ensure is synchronous, like the wake wait in
+section 5 — the request that triggers a swap pays the swap
+latency (~15–30s measured class: Ollama unload ~2–5s,
+llama-server load ~12s, Ollama reload ~11s). There is no
+background pre-swapping in v1.
+
+25.3 If the agent errors, times out (60s cap), or reports
+not-ready, the request fails loudly: 502 to the client, a
+SWAP-FAIL log line, residency marked unknown. There is no
+silent fallback to the other engine — the pass-through
+guarantee (DESIGN.md) forbids quietly serving a different
+model than the one requested. A failed swap never wedges the
+group: the next request retries ensure from scratch. Swap
+events never touch mode; mode stays the operator's signal.
+
+25.4 The group agent is a small service on the backend host.
+For the Anton group it is the revived engine switcher
+(~/engine/engine.py on Anton, token-authed, LAN-only, port
+8090), generalized from its PolyStrata-era form. It exposes
+`GET /status` (VRAM used/free, Ollama resident models,
+llama-server state, current resident as the agent sees it) and
+`POST /switch {"to": "ollama" | "llama"}`, which performs the
+swap and returns only when the target is ready: to llama —
+unload all Ollama models (keep_alive 0), wait for VRAM to
+drain, start llama-server (qwen3-coder:30b blob,
+--n-cpu-moe 32, --alias qwen3-coder:30b, port 11437), wait for
+/health 200; to ollama — stop llama-server and wait for VRAM
+to drain (Ollama is a daemon and loads models on its next
+request; there is nothing to start). The agent is the only
+component that starts or stops processes; gondola never execs
+anything on a backend host. The switch target is the backend's
+`agent_name` — the name the agent knows that backend by
+(`ollama` and `llama` in the Anton group) — not the gondola
+backend name. The agent's token lives in its token file on the
+host; gondola's config carries the same token for the group,
+and it is never logged.
+
+25.5 Fleet configuration (v1). A new backend `AntonLlama`:
+dialect "openai" (section 23), URL http://10.0.0.80:11437,
+model qwen3-coder:30b, `group: anton-gpu`. The existing `Anton`
+backend joins the same group. Home mode: role coder routes to
+AntonLlama; brain, heavy, and utility stay on Anton (Ollama).
+Away and dev modes are unchanged (JARVIS, ungrouped). Resulting
+behavior: the 08:00 health report (brain) runs on Ollama; the
+08:05 digest (coder) pays one swap to llama.cpp and generates
+~19% faster per token; the next Ollama request pays one swap
+back. An interactive coder session holds llama residency until
+an Ollama role is next demanded.
+
+25.6 Residency starts as "unknown" on gondola start; the first
+grouped request always runs ensure. The agent's /switch is
+idempotent — switching to the already-resident engine is a
+fast no-op that verifies health. Gondola exposes per-group
+residency and the last swap result in /admin/settings. Swap
+events are logged as SWAP and SWAP-FAIL lines, distinct from
+ROUTE lines, so existing log consumers (the digest, the stats
+producer) are unaffected.
+
+25.7 Config validation (startup errors). A group name used by
+only one backend is an error — a group of one is a config
+mistake. Every backend in a group must name the same agent URL
+and token; differing agent settings inside one group are an
+error. A group declaration on a backend that is "ignored" in
+every mode is allowed (consistent with section 24's warm
+rules) but pointless.
+
+25.8 Testing requirements. Unit: the validation rules in 25.7;
+swap-lock serialization (concurrent requests for opposite
+engines produce exactly one swap, the rest queue); an ensure
+failure leaves residency unknown and the next request retries.
+Live acceptance, all through production gondola in home mode:
+(1) a brain request answers on Ollama at normal warm speed;
+(2) a coder request shows a SWAP line, answers from llama.cpp,
+and generates in the ~33 tok/s class on the standard bench
+prompt; (3) a brain request again — swap back, normal answer;
+the exact sequence that failed in the coexistence check now
+passes; (4) the coder digest job test-fires and grades exact
+against the log export, as it did on Ollama; (5) killing the
+agent mid-swap fails the request loudly with a SWAP-FAIL and
+the group recovers on the next request.
+
+25.9 Out of scope (v1). JARVIS grouping (single engine, 12GB,
+hands-off rules). PolyStrata revival (parked by the operator
+2026-11-24; the group mechanism would admit it later as a
+third Anton backend if it is ever un-parked). Idle timers and
+automatic revert to Ollama (demand swap only; residency while
+idle is harmless because the next demand swaps anyway).
+Interaction with section 24 warm residency: warm sets are
+per-backend and independent; a warm assertion against a
+non-resident grouped backend is skipped and logged — warm
+never triggers a swap.
