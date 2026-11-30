@@ -819,9 +819,11 @@ any group is unaffected.
 group's resident, gondola first runs an ensure step: it takes
 the group's swap lock (one swap at a time per group; requests
 for the group queue behind it), calls the group's agent
-`POST /switch {"to": "<backend>"}` (see 25.4), waits for it to
-report ready, marks the backend resident, and only then routes
-the request. Ensure is synchronous, like the wake wait in
+`POST /switch {"to": "<agent_name>"}` (see 25.4), waits for it
+to report ready, marks the backend resident, and only then
+routes the request. A grouped request holds the group lock for
+its whole duration, so the resident engine is never swapped
+away mid-generation. Ensure is synchronous, like the wake wait in
 section 5 — the request that triggers a swap pays the swap
 latency (~15–30s measured class: Ollama unload ~2–5s,
 llama-server load ~12s, Ollama reload ~11s). There is no
@@ -851,9 +853,12 @@ drain, start llama-server (qwen3-coder:30b blob,
 to drain (Ollama is a daemon and loads models on its next
 request; there is nothing to start). The agent is the only
 component that starts or stops processes; gondola never execs
-anything on a backend host. The agent's token lives in its
-token file on the host; gondola's config carries the same
-token for the group, and it is never logged.
+anything on a backend host. The switch target is the backend's
+`agent_name` — the name the agent knows that backend by
+(`ollama` and `llama` in the Anton group) — not the gondola
+backend name. The agent's token lives in its token file on the
+host; gondola's config carries the same token for the group,
+and it is never logged.
 
 25.5 Fleet configuration (v1). A new backend `AntonLlama`:
 dialect "openai" (section 23), URL http://10.0.0.80:11437,
