@@ -4,6 +4,23 @@ All notable changes to gondola are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions match the
 `version` constant in the code and the GitHub release tags.
 
+## [0.10.0] — 2026-11-29
+
+### Added
+
+- **Engine groups** (SPEC §25): backends can declare a shared
+  `group` when they share one physical GPU. Before routing to a
+  grouped backend that is not the group's resident engine, gondola
+  asks the group's agent to switch (`POST /switch`), waits for it
+  to report ready, and only then routes; a grouped request holds
+  the group lock for its whole duration so an in-flight generation
+  is never swapped out from under. A failed switch fails the
+  request loudly (502, `SWAP-FAIL` log line) and the next request
+  retries — never a silent fallback to the other engine. Group
+  residency and the last swap result are exposed in
+  `/admin/settings`. First fleet use: Anton's coder role moves to
+  a llama.cpp backend that swaps against Ollama on the 8 GB card.
+
 ## [0.9.0] — 2026-11-23
 
 ### Added

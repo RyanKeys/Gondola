@@ -15,6 +15,13 @@ import (
 // PolyStrata. APIKey is gondola's Bearer credential to an openai
 // backend; MaxContext is informational only (shown in the console)
 // — an openai backend's context length is its launch property.
+//
+// Group, AgentURL, AgentToken, and AgentName implement engine
+// groups (SPEC.md section 25): backends sharing a Group name share
+// one physical GPU, at most one of them resident at a time. Before
+// routing to a grouped backend that is not resident, gondola asks
+// the group's agent (AgentURL, Bearer AgentToken) to switch to the
+// backend's AgentName — the name the agent knows it by.
 type BackendCfg struct {
 	URL           string   `yaml:"url" json:"url"`
 	MAC           string   `yaml:"mac" json:"mac"`
@@ -24,6 +31,10 @@ type BackendCfg struct {
 	Dialect       string   `yaml:"dialect" json:"dialect"`
 	APIKey        string   `yaml:"api_key" json:"api_key"`
 	MaxContext    int      `yaml:"max_context" json:"max_context"`
+	Group         string   `yaml:"group" json:"group"`
+	AgentURL      string   `yaml:"agent_url" json:"agent_url"`
+	AgentToken    string   `yaml:"agent_token" json:"agent_token"`
+	AgentName     string   `yaml:"agent_name" json:"agent_name"`
 }
 
 // IsOpenAI reports whether the backend speaks the OpenAI dialect.
@@ -151,6 +162,41 @@ func (c *Config) validate() error {
 		}
 		if b.MaxContext < 0 {
 			return fmt.Errorf("config: backend %q: max_context must not be negative", name)
+		}
+	}
+	// Engine groups (section 25.7): a group needs at least two
+	// backends, every member must name its agent, and all members
+	// must agree on the group's agent URL and token.
+	groups := map[string][]string{}
+	for _, name := range c.BackendNames() {
+		b := c.Backends[name]
+		if b.Group == "" {
+			continue
+		}
+		if b.AgentURL == "" {
+			return fmt.Errorf("config: backend %q: group %q requires agent_url", name, b.Group)
+		}
+		if b.AgentName == "" {
+			return fmt.Errorf("config: backend %q: group %q requires agent_name", name, b.Group)
+		}
+		groups[b.Group] = append(groups[b.Group], name)
+	}
+	groupNames := make([]string, 0, len(groups))
+	for g := range groups {
+		groupNames = append(groupNames, g)
+	}
+	sort.Strings(groupNames)
+	for _, g := range groupNames {
+		members := groups[g]
+		if len(members) == 1 {
+			return fmt.Errorf("config: group %q has only one backend (%s); a group needs at least two", g, members[0])
+		}
+		first := c.Backends[members[0]]
+		for _, m := range members[1:] {
+			b := c.Backends[m]
+			if b.AgentURL != first.AgentURL || b.AgentToken != first.AgentToken {
+				return fmt.Errorf("config: group %q: backend %q agent_url/agent_token differ from backend %q; a group shares one agent", g, m, members[0])
+			}
 		}
 	}
 	if c.DefaultMode == "" {
