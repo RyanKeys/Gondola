@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const version = "0.9.0"
+const version = "0.10.0"
 
 // Dispatcher is the running proxy.
 type Dispatcher struct {
@@ -19,7 +19,8 @@ type Dispatcher struct {
 	waker    *waker
 	client   *http.Client // no timeout: generation streams are long-lived
 	activity *activityLog
-	cfgPath  string // config file on disk, for the web UI editor (section 15)
+	groups   map[string]*groupState // engine groups (section 25)
+	cfgPath  string                 // config file on disk, for the web UI editor (section 15)
 }
 
 func NewDispatcher(cfg *Config) *Dispatcher {
@@ -29,6 +30,7 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 		waker:    newWaker(),
 		client:   &http.Client{},
 		activity: newActivityLog(),
+		groups:   buildGroups(cfg),
 	}
 }
 
@@ -233,6 +235,20 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadRequest, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "dialect mismatch", Input: preview})
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("backend %s speaks the openai dialect; only /v1/chat/completions is proxied to openai backends", dec.Backend)})
 		return
+	}
+	if bcfg.Group != "" {
+		// Engine groups (section 25): hold the group lock for the
+		// whole request, and make the target backend the group's
+		// resident engine before probing reachability — a
+		// non-resident grouped backend is down until the swap
+		// starts it, so ensureUp would report it unreachable.
+		unlock := d.lockGroup(dec.Backend)
+		defer unlock()
+		if err := d.ensureResident(dec.Backend); err != nil {
+			d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "engine swap failed", Input: preview})
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
 	}
 	if !d.ensureUp(dec.Backend, mode) {
 		d.logf("ROUTE mode=%s model=%s -> %s FAILED (unreachable, wake allowed=%v)", modeName, model, dec.Backend, mode.Wake)
