@@ -914,3 +914,119 @@ Interaction with section 24 warm residency: warm sets are
 per-backend and independent; a warm assertion against a
 non-resident grouped backend is skipped and logged — warm
 never triggers a swap.
+
+## 26. Auto routing — shadow mode (specified and built 2026-12-02)
+
+Motivation: modes are blunt. Away sends everything to the big
+machine, home sends everything to the always-on box, and the
+operator has to know in advance which he needs. The router should
+decide per request — light work to the light machine, heavy work
+to the heavy machine — from facts it can observe: what is loaded
+where, what is already in flight, and how fast each backend has
+actually generated for that model.
+
+26.1 Design framing. DESIGN.md invariant 4 (the mode is the
+operator's signal) is preserved: auto routing is a *policy the
+operator configures*, declared by a mode with `policy: auto`.
+Gondola never changes its mode or its policy. Existing modes are
+untouched. This section builds **shadow mode only**: the policy
+scores every request and logs what it *would* have chosen, while
+routing follows the current mode exactly as before. Enabling the
+policy to steer requests is a later decision, gated on grading
+the shadow log (26.7). Selecting a `policy: auto` mode in this
+release routes by that mode's `default`, like any mode — the
+policy itself never steers.
+
+26.2 What the policy decides. Only the backend, and only in
+shadow. Role requests would serve the winning backend's existing
+role model (section 4.2). Explicit-model requests pass through
+untouched: a backend is a shadow candidate for one only on
+observable evidence it can serve that exact model (its default, a
+family pin, a role override for it, or residency) — and when no
+backend has any evidence, shadow keeps the actual route and says
+so rather than inventing an inventory. An `X-Backend` pin is an
+order: shadow records agreement and scores nothing. Grouped
+backends (section 25) are candidates via their group: a
+non-resident grouped backend is scored with a swap penalty
+instead of a cold-load penalty, and its queue includes its group
+peers' in-flight requests, because they share one GPU.
+
+26.3 Signals. Only what gondola can observe itself: the role and
+the estimated request/output size from the body; model residency
+and `size_vram` from each backend's `/api/ps`; gondola's own
+in-flight request counts per backend; the section 20 throughput
+averages per backend+model; reachability in each backend's own
+dialect; engine-group residency (section 25); and two new static
+config facts per backend — `vram_gb` and `tier` (`light` or
+`heavy`, the generation-rate prior used until throughput is
+measured: 25 tok/s light, 50 heavy, 30 undeclared). Signal
+snapshots are cached for 10 s and probed off the response path.
+Host telemetry (GPU utilisation, a game running on a backend) is
+deliberately out of scope: gondola cannot see it, and does not
+guess.
+
+26.4 Scoring. For each candidate, in seconds:
+`expected = queue + cold + wake + generation`, where queue is the
+backend's in-flight count times this request's generation
+estimate, cold is the cold-load penalty (default 30 s; the swap
+penalty, default 45 s, for a non-resident grouped backend; zero
+when the model is resident), wake is the wake penalty (default
+20 s) when the backend is down and the request may wake it, and
+generation is the estimated output tokens divided by the measured
+(or prior) tok/s. Lowest expected time wins, subject to 26.5.
+Every term is printed in the shadow line; there is no hidden
+weighting.
+
+26.5 Guardrails. (a) Wake: a down backend is a candidate only
+when the request's role is in the policy's `wake_for_roles`
+(default `coder`, `heavy`) and it has a MAC — light roles never
+wake the big machine, the phase-1 form of the game veto. (b) Fit
+ceiling: a model whose *observed* `size_vram` exceeds a backend's
+`vram_gb` excludes that backend, unless the policy sets
+`allow_spill: true`; with no observation there is no exclusion —
+gondola does not guess a model's size from its name. (c)
+Anti-flap: a challenger must beat the actually-routed backend by
+`min_saving_pct` (default 20) or shadow keeps the incumbent.
+(d) No candidate: shadow records that auto would have failed
+loudly. It never proposes a substitute model.
+
+26.6 Logging. Every routed request (when any mode declares
+`policy: auto`; otherwise shadow is fully off) produces one
+`SHADOW` line — current mode, requested model, would-be
+backend/model, the actual backend/model and its expected time,
+whether the choice would have changed, the top factor in words,
+and every candidate with its score terms or exclusion reason —
+and the same verdict in short form on the request's activity
+entry (`shadow` field, section 15). Shadow evaluation runs in
+its own goroutine after the route is recorded; it cannot delay,
+fail, or alter the request.
+
+26.7 Rollout and grading. Ship shadow, run it in production
+unchanged, then grade: after at least 100 real requests, compare
+each SHADOW line against what actually happened (durations, cold
+loads, queues) and report agreement, would-have-been-faster, and
+every wrong call with its reason. Enabling the policy requires
+the operator's word after that report, and is a mode selection,
+not a redeploy; switching back is the rollback.
+
+26.8 Config (additions only; existing configs validate
+unchanged). Backends gain optional `vram_gb` (non-negative) and
+`tier` (`light` or `heavy`). A mode gains optional `policy`
+(`auto` is the only value) and an `auto` block: `wake_for_roles`
+(each must name a defined role), `min_saving_pct` (0–100),
+`allow_spill`, and the penalty overrides `wake_penalty_sec`,
+`cold_load_penalty_sec`, `swap_penalty_sec` (non-negative; zero
+means the 26.4 defaults). Any other policy value, an unknown
+tier, or an out-of-range field is a startup error.
+
+26.9 Testing requirements. The scorer's decision table as unit
+tests (light role never wakes a sleeping backend; heavy role
+wakes it when the incumbent is busy; resident beats cold on a
+short request; fit ceiling and its allow_spill lift; anti-flap on
+a near tie; grouped candidate pays the swap penalty and its
+peers' queue; no candidate is a loud failure, never a
+substitution); explicit-model pass-through under shadow; the
+26.8 validation rules; and a live-matrix test proving routing
+outcomes are byte-identical with an auto policy defined versus
+not, across role, explicit, unknown-explicit, header-pinned, and
+model-less requests.

@@ -4,6 +4,23 @@ All notable changes to gondola are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions match the
 `version` constant in the code and the GitHub release tags.
 
+## [0.11.0] — 2026-12-02
+
+### Added
+
+- **Auto routing, shadow mode** (SPEC §26): a mode can declare
+  `policy: auto` with an `auto` block (`wake_for_roles`,
+  `min_saving_pct`, `allow_spill`, penalty overrides), and
+  backends can declare `vram_gb` and `tier`. When such a mode
+  exists, every routed request is also scored by the policy —
+  from residency (`/api/ps`), in-flight counts, measured
+  throughput, reachability, and engine-group residency — and the
+  would-be choice is logged as a `SHADOW` line with every score
+  term and the top factor, plus a `shadow` field on the activity
+  entry. Routing is unchanged: shadow evaluation runs off the
+  response path and never steers a request. Enabling the policy
+  is a separate decision, gated on grading the shadow log.
+
 ## [0.10.0] — 2026-11-29
 
 ### Added

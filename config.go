@@ -35,6 +35,14 @@ type BackendCfg struct {
 	AgentURL      string   `yaml:"agent_url" json:"agent_url"`
 	AgentToken    string   `yaml:"agent_token" json:"agent_token"`
 	AgentName     string   `yaml:"agent_name" json:"agent_name"`
+	// VRAMGB and Tier are auto-routing (section 26) capability
+	// facts: the backend's GPU memory in GiB (the fit ceiling) and
+	// its capability tier ("light" or "heavy", the throughput
+	// prior when nothing has been measured). Both are optional;
+	// a zero VRAMGB means "no fit ceiling known", an empty Tier
+	// means the neutral prior.
+	VRAMGB int    `yaml:"vram_gb" json:"vram_gb,omitempty"`
+	Tier   string `yaml:"tier" json:"tier,omitempty"`
 }
 
 // IsOpenAI reports whether the backend speaks the OpenAI dialect.
@@ -78,13 +86,98 @@ func (r RoleTarget) Model(backend string) string {
 // Roles may override individual roles; Wake gates Wake-on-LAN for the
 // whole mode; PinDefaultModel rewrites any model to the chosen backend's
 // default (benchmark isolation); TTL auto-returns to the default mode.
+//
+// Policy "auto" (section 26) marks a mode as defining an auto-routing
+// policy. In this release the policy is only ever evaluated in shadow
+// (see auto.go): defining an auto mode turns shadow evaluation on for
+// every request, and selecting the auto mode routes exactly like its
+// Default says — the policy never steers a request until a later,
+// separately approved enable.
 type ModeCfg struct {
 	Default         string            `yaml:"default" json:"default"`
 	Wake            bool              `yaml:"wake" json:"wake"`
 	PinDefaultModel bool              `yaml:"pin_default_model" json:"pin_default_model"`
 	TTL             string            `yaml:"ttl" json:"ttl"`
 	Roles           map[string]string `yaml:"roles" json:"roles"`
+	Policy          string            `yaml:"policy" json:"policy,omitempty"`
+	Auto            *AutoCfg          `yaml:"auto" json:"auto,omitempty"`
 	TTLDur          time.Duration     `yaml:"-" json:"-"`
+}
+
+// AutoCfg is one auto-routing policy (section 26). WakeForRoles lists
+// the roles allowed to wake a sleeping backend (light roles are not
+// on it by default: they never wake the big machine). MinSavingPct is
+// the anti-flap margin: a challenger must beat the actually-routed
+// backend's expected time by at least this percentage to be the
+// would-be winner. AllowSpill lifts the VRAM fit ceiling. The three
+// penalty fields are the scoring constants, in seconds; zero means
+// the documented default.
+type AutoCfg struct {
+	WakeForRoles       []string `yaml:"wake_for_roles" json:"wake_for_roles,omitempty"`
+	MinSavingPct       int      `yaml:"min_saving_pct" json:"min_saving_pct,omitempty"`
+	AllowSpill         bool     `yaml:"allow_spill" json:"allow_spill,omitempty"`
+	WakePenaltySec     float64  `yaml:"wake_penalty_sec" json:"wake_penalty_sec,omitempty"`
+	ColdLoadPenaltySec float64  `yaml:"cold_load_penalty_sec" json:"cold_load_penalty_sec,omitempty"`
+	SwapPenaltySec     float64  `yaml:"swap_penalty_sec" json:"swap_penalty_sec,omitempty"`
+}
+
+// Auto-policy defaults (section 26.4), applied by validation when a
+// policy leaves a field at zero.
+const (
+	defaultMinSavingPct       = 20
+	defaultWakePenaltySec     = 20.0
+	defaultColdLoadPenaltySec = 30.0
+	defaultSwapPenaltySec     = 45.0
+)
+
+// withDefaults returns the policy with every zero field replaced by
+// its documented default.
+func (a AutoCfg) withDefaults() AutoCfg {
+	if len(a.WakeForRoles) == 0 {
+		a.WakeForRoles = []string{"coder", "heavy"}
+	}
+	if a.MinSavingPct == 0 {
+		a.MinSavingPct = defaultMinSavingPct
+	}
+	if a.WakePenaltySec == 0 {
+		a.WakePenaltySec = defaultWakePenaltySec
+	}
+	if a.ColdLoadPenaltySec == 0 {
+		a.ColdLoadPenaltySec = defaultColdLoadPenaltySec
+	}
+	if a.SwapPenaltySec == 0 {
+		a.SwapPenaltySec = defaultSwapPenaltySec
+	}
+	return a
+}
+
+// canWake reports whether a request in the named role ("" for a
+// non-role request) may wake a sleeping backend under this policy.
+func (a AutoCfg) canWake(role string) bool {
+	for _, r := range a.WakeForRoles {
+		if r == role {
+			return true
+		}
+	}
+	return false
+}
+
+// AutoPolicy returns the config's auto-routing policy and true when
+// any mode declares `policy: auto`. When several do, the first in
+// mode-name order wins, for determinism. The returned policy has its
+// defaults applied.
+func (c *Config) AutoPolicy() (AutoCfg, bool) {
+	for _, name := range c.ModeNames() {
+		m := c.Modes[name]
+		if m.Policy != "auto" {
+			continue
+		}
+		if m.Auto != nil {
+			return m.Auto.withDefaults(), true
+		}
+		return AutoCfg{}.withDefaults(), true
+	}
+	return AutoCfg{}, false
 }
 
 // Config is the whole dispatcher configuration (SPEC.md section 4).
@@ -163,6 +256,14 @@ func (c *Config) validate() error {
 		if b.MaxContext < 0 {
 			return fmt.Errorf("config: backend %q: max_context must not be negative", name)
 		}
+		if b.VRAMGB < 0 {
+			return fmt.Errorf("config: backend %q: vram_gb must not be negative", name)
+		}
+		switch b.Tier {
+		case "", "light", "heavy":
+		default:
+			return fmt.Errorf("config: backend %q: tier %q is not \"light\" or \"heavy\"", name, b.Tier)
+		}
 	}
 	// Engine groups (section 25.7): a group needs at least two
 	// backends, every member must name its agent, and all members
@@ -224,6 +325,26 @@ func (c *Config) validate() error {
 			}
 			m.TTLDur = d
 			c.Modes[name] = m
+		}
+		switch m.Policy {
+		case "":
+		case "auto":
+			if m.Auto != nil {
+				a := m.Auto
+				for _, role := range a.WakeForRoles {
+					if _, ok := c.Roles[role]; !ok {
+						return fmt.Errorf("config: mode %q: auto wake_for_roles names undefined role %q", name, role)
+					}
+				}
+				if a.MinSavingPct < 0 || a.MinSavingPct > 100 {
+					return fmt.Errorf("config: mode %q: auto min_saving_pct %d is outside 0-100", name, a.MinSavingPct)
+				}
+				if a.WakePenaltySec < 0 || a.ColdLoadPenaltySec < 0 || a.SwapPenaltySec < 0 {
+					return fmt.Errorf("config: mode %q: auto penalties must not be negative", name)
+				}
+			}
+		default:
+			return fmt.Errorf("config: mode %q: policy %q is not \"auto\"", name, m.Policy)
 		}
 	}
 	for role, target := range c.Roles {
