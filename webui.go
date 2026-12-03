@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"regexp"
@@ -25,7 +26,7 @@ const activityCapacity = 300
 type activityEntry struct {
 	id              uint64
 	Time            time.Time `json:"time"`
-	Kind            string    `json:"kind"` // "route", "mode", "config", "wake"
+	Kind            string    `json:"kind"` // "route", "response", "mode", "config", "wake"
 	Mode            string    `json:"mode,omitempty"`
 	Requested       string    `json:"requested,omitempty"`
 	Served          string    `json:"served,omitempty"`
@@ -41,6 +42,7 @@ type activityEntry struct {
 	PromptEvalCount int       `json:"prompt_eval_count,omitempty"`
 	TPS             float64   `json:"tok_per_sec,omitempty"`
 	TPSApprox       bool      `json:"tok_per_sec_approx,omitempty"`
+	Chunks          int       `json:"chunks,omitempty"` // proxy write chunks (response entries, section 27.9)
 }
 
 // activityLog is a fixed-capacity ring of recent events, newest last.
@@ -84,6 +86,39 @@ func (a *activityLog) complete(id uint64, totalMs int64, tp throughput) {
 			a.entries[i].TPSApprox = tp.approx
 			return
 		}
+	}
+}
+
+// addResponse records the response-completion entry (section
+// 27.9): the receipt that closes the loop the route entry opens.
+// It is added after the response has finished streaming back, off
+// the delivery path, and carries the same backend/model/status as
+// its route entry plus the measured outcome — total elapsed time
+// and the observed token counters, or the chunk count when the
+// backend reported no usage.
+func (a *activityLog) addResponse(route activityEntry, totalMs int64, tp throughput, chunks int) uint64 {
+	e := activityEntry{
+		Kind: "response", Mode: route.Mode, Requested: route.Requested,
+		Served: route.Served, Backend: route.Backend, Path: route.Path,
+		Status: route.Status, Rewritten: route.Rewritten, Ms: totalMs,
+		EvalCount: tp.evalCount, PromptEvalCount: tp.promptEvalCount,
+		TPS: tp.tps, TPSApprox: tp.approx, Chunks: chunks,
+		Detail: responseDetail(tp, chunks),
+	}
+	return a.add(e)
+}
+
+// responseDetail renders the completion entry's one-line summary:
+// token counts when the backend reported usage, otherwise the
+// number of chunks the response arrived in.
+func responseDetail(tp throughput, chunks int) string {
+	switch {
+	case tp.evalCount > 0:
+		return fmt.Sprintf("response complete: %d tokens (%d prompt)", tp.evalCount, tp.promptEvalCount)
+	case chunks > 0:
+		return fmt.Sprintf("response complete: %d chunks (no usage reported)", chunks)
+	default:
+		return "response complete"
 	}
 }
 

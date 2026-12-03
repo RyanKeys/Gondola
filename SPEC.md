@@ -1082,3 +1082,104 @@ with SHADOW logging unchanged. `policy: auto` combined with
 served model per request, so there is nothing to pin. The modes
 view summarises an auto mode as routing per request by policy,
 naming the default as fallback/incumbent only.
+
+## 27. Model auto-selection (specified and built 2026-12-02; Phase 1)
+
+Motivation: section 26 picks the machine, but the caller still
+picks the class (brain / coder / utility). A model-less request
+in an auto mode landed wherever residency put it — fastest, but
+nobody decided which model fit the prompt. This section adds
+that decision: when the caller does not specify, gondola
+classifies the request, chooses the class, then section 26
+chooses the machine.
+
+27.1 Trigger. Classification runs only when the current mode
+declares `policy: auto` and the request names no model and no
+role — `model` absent, empty, or the literal `"auto"` — on a
+chat-shaped path (`/v1/chat/completions`, `/api/chat`,
+`/api/generate`), with no `X-Backend` pin. A request that names
+a model or a role is routed exactly as before; classification
+can never override, downgrade, or substitute a caller's
+explicit choice, and pins are unaffected. In a non-auto mode,
+`"auto"` remains an ordinary (unknown) model name.
+
+27.2 What it chooses. One of the existing role classes —
+`utility`, `brain`, `coder` (heavy remains retired to coder).
+No new models are introduced. The chosen class is routed as a
+role request: Resolve resolves it, then the section 26 scorer
+picks the backend. If the chosen class is not a defined role,
+the nearest defined class stands (brain first); if no class is
+defined, the request is not classified.
+
+27.3 Phase 1 classification (deterministic; signals from the
+request body only, no extra model call, no added latency). Hard
+rules, in order:
+
+1. Tool payloads floor at brain. A request carrying `tools` /
+   function definitions — or tool-shaped history — is an agent
+   turn and never classifies below brain; if the tool set or
+   the conversation carries code-editing signals (rule 2), it
+   is coder.
+2. Code signals in the latest user message → coder: code
+   fences, diff/patch headers, stack traces, or a dominant
+   share (≥ half, at least 3) of code-like lines.
+3. Context fit escalates. A class's usable context is the
+   largest `max_context` declared by a backend whose default
+   model is the class's model on that backend (max_context
+   describes the model a backend is built around, section 23).
+   If the estimated prompt size (26.3 estimator) exceeds the
+   class's usable context, escalate to the next class that
+   fits. An unknown context never excludes a class — gondola
+   does not guess; if no class provably fits, the highest
+   class stands and routing serves or fails loudly as usual.
+4. Short and simple → utility: latest user message under the
+   policy's `classify_short_tokens` (default 120), no tools, no
+   code, and a short history (≤ 4 messages).
+
+Otherwise a scored fallback weighs prompt and history length,
+reasoning-keyword and code-keyword density, and the requested
+output size, with brain holding a prior as the safe generalist;
+ties and low margins resolve to brain. Every classification
+logs one line — `CLASSIFY model=auto class=coder
+via=hard:code-fence features=[tools=false code=0.81 len=412
+hist=1 maxtok=0]` — and the route's activity entry records the
+class and rule alongside the section 26 AUTO verdict.
+
+27.4 Caller floor. `X-Min-Class: brain` (or `coder`; `heavy` is
+accepted as the coder alias) floors classification: the result
+is that class or higher, never lower. An unrecognised value is
+not a class and is ignored. The header affects classification
+only; named requests are never classified.
+
+27.5 Phase 2 (specced, NOT built). A token-capped classification
+call to the utility model may later break low-margin scored
+ties, with both verdicts logged. It ships only after Phase 1
+CLASSIFY logs have been reviewed, and is recorded here so the
+log format and header contract do not change when it arrives.
+
+27.6 Config. The `auto` block gains optional
+`classify_short_tokens` (non-negative; zero means the default
+120). Existing configs validate unchanged.
+
+27.7 Testing. The classifier's tabletop corpus as unit tests
+(tool turn ≥ brain; code-editing tool turn → coder; fence /
+diff / stack trace / code-dominant → coder; one-line factual →
+utility; long-context → escalated class; multi-turn chat →
+brain); the floor (raises only, alias, invalid ignored); a live
+matrix proving named-model, named-role, and pinned requests
+route byte-identically to v0.12.0 and that `"auto"` in a
+non-auto mode is still an ordinary model name; and the 27.9
+completion entries, streaming and non-streaming.
+
+27.9 Activity: response-completion line. Every routed request
+that receives a response gains a paired activity entry of kind
+`response` when the response finishes coming back: the same
+backend, model, and status as its route entry, the total
+elapsed time, and the token counts where the backend reported
+them (usage on non-streaming responses; streamed responses
+without usage report the elapsed time and the chunk count).
+The entry is recorded after delivery completes — it can never
+delay or alter the response — and the route entry's own
+finalisation (section 20) is unchanged. In the console it is
+the receipt that closes the loop the route line opens: the
+measured outcome beside the section 26 estimate.

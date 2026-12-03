@@ -90,10 +90,26 @@ server:
 		t.Fatalf("proxy: got %d", rec.Code)
 	}
 	entries := d.activity.recent(10)
-	if len(entries) != 1 {
+	// Section 27.9: the route entry plus its paired response entry.
+	if len(entries) != 2 {
 		t.Fatalf("entries: %d", len(entries))
 	}
-	e := entries[0]
+	var e activityEntry
+	foundRoute, foundResponse := false, false
+	for _, en := range entries {
+		switch en.Kind {
+		case "route":
+			e, foundRoute = en, true
+		case "response":
+			foundResponse = true
+			if en.EvalCount != 100 || en.PromptEvalCount != 7 {
+				t.Fatalf("response entry counters: %+v", en)
+			}
+		}
+	}
+	if !foundRoute || !foundResponse {
+		t.Fatalf("entries: %+v", entries)
+	}
 	if e.EvalCount != 100 || e.PromptEvalCount != 7 || math.Abs(e.TPS-50) > 0.01 || e.TPSApprox {
 		t.Fatalf("completed entry: %+v", e)
 	}
