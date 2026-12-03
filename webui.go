@@ -35,6 +35,7 @@ type activityEntry struct {
 	Rewritten       bool      `json:"rewritten,omitempty"`
 	Ms              int64     `json:"ms,omitempty"`
 	Detail          string    `json:"detail,omitempty"`
+	Shadow          string    `json:"shadow,omitempty"` // auto-routing shadow verdict (section 26)
 	Input           string    `json:"input,omitempty"`
 	EvalCount       int       `json:"eval_count,omitempty"`
 	PromptEvalCount int       `json:"prompt_eval_count,omitempty"`
@@ -81,6 +82,20 @@ func (a *activityLog) complete(id uint64, totalMs int64, tp throughput) {
 			a.entries[i].PromptEvalCount = tp.promptEvalCount
 			a.entries[i].TPS = tp.tps
 			a.entries[i].TPSApprox = tp.approx
+			return
+		}
+	}
+}
+
+// setShadow attaches a shadow verdict (section 26) to an entry.
+// Shadow evaluation runs off the response path, after the route was
+// recorded, so the verdict lands on the entry asynchronously.
+func (a *activityLog) setShadow(id uint64, text string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := range a.entries {
+		if a.entries[i].id == id {
+			a.entries[i].Shadow = text
 			return
 		}
 	}

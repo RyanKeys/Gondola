@@ -1,0 +1,583 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Auto routing, shadow mode (SPEC.md section 26). The auto policy
+// scores every backend for a request and records what it WOULD have
+// chosen, with its reasons. It never steers a request: the routed
+// Decision always comes from Config.Resolve exactly as before, and
+// shadow evaluation runs after that decision, off the response path.
+// Enabling auto routing is a separate, later decision gated on
+// grading the shadow log this produces.
+//
+// The scorer is a pure function of (config, policy, request, signals)
+// so the whole decision table is unit-testable without a network.
+// Signals are only facts gondola can observe itself (section 26.3):
+// reachability, model residency from /api/ps, gondola's own in-flight
+// counts, the section 20 throughput averages, and engine-group
+// residency from section 25.
+
+// autoRequest is what the scorer knows about one request.
+type autoRequest struct {
+	Requested       string // model as requested ("" = model-less)
+	Role            string // role name when Requested is a role, else ""
+	ActualBackend   string // the backend Resolve actually chose
+	ActualServed    string // the model Resolve actually served
+	HeaderPin       bool   // an X-Backend header pinned the route
+	EstInputTokens  int
+	EstOutputTokens int
+}
+
+// backendSignals is the observable state of one backend at scoring
+// time. Resident maps a loaded model name to its VRAM footprint in
+// bytes (0 when the size is unknown, e.g. an openai backend).
+type backendSignals struct {
+	Up       bool
+	Resident map[string]int64
+	InFlight int
+	TPS      map[string]float64 // served model -> measured avg tok/s (section 20)
+	// GroupResident is the resident backend of this backend's engine
+	// group ("" = ungrouped, or residency unknown).
+	GroupResident string
+}
+
+// autoCandidate is one backend's scored (or excluded) candidacy.
+type autoCandidate struct {
+	Backend  string
+	Model    string // the model this backend would serve
+	Excluded string // exclusion reason; empty when scored
+	Resident bool
+	QueueSec float64
+	ColdSec  float64 // cold-load penalty, or the swap penalty for a non-resident grouped backend
+	WakeSec  float64
+	GenSec   float64
+	Expected float64 // QueueSec + ColdSec + WakeSec + GenSec
+	TPS      float64 // the tok/s the generation estimate used
+}
+
+// autoDecision is the scorer's verdict.
+type autoDecision struct {
+	Backend        string // would-be winner ("" when NoCandidate)
+	Model          string
+	Candidates     []autoCandidate
+	ActualExpected float64 // expected time of the actually-routed candidate; -1 when it was not scored
+	HasActual      bool
+	NoCandidate    bool
+	AntiFlap       bool // the raw winner lost to the incumbent under the min-saving margin
+	TopFactor      string
+}
+
+// tierTPS is the generation-rate prior for a backend tier, used only
+// when no throughput has been measured for that backend+model yet:
+// the capability prior (light roles lean to the light tier because
+// its models are resident there, heavy work leans to the heavy tier
+// because it generates faster there).
+func tierTPS(tier string) float64 {
+	switch tier {
+	case "heavy":
+		return 50
+	case "light":
+		return 25
+	default:
+		return 30
+	}
+}
+
+// observedModelBytes returns the largest VRAM footprint any backend
+// reports for the model, or 0 when none does.
+func observedModelBytes(model string, sig map[string]backendSignals) int64 {
+	var best int64
+	for _, s := range sig {
+		if sz, ok := s.Resident[model]; ok && sz > best {
+			best = sz
+		}
+	}
+	return best
+}
+
+// canServeExplicit reports the observable evidence that a backend can
+// serve an explicitly named model: it is the backend's default, one
+// of its family pins matches, a role override names it for this
+// backend, or it is resident there. This is evidence for scoring
+// only — pass-through routing never consults it.
+func (c *Config) canServeExplicit(name, model string, s backendSignals) bool {
+	b := c.Backends[name]
+	if model == b.DefaultModel {
+		return true
+	}
+	for _, p := range b.ModelPrefixes {
+		if strings.HasPrefix(model, p) {
+			return true
+		}
+	}
+	for _, target := range c.Roles {
+		if target.Model(name) == model && len(target.Overrides) > 0 {
+			if _, ok := target.Overrides[name]; ok {
+				return true
+			}
+		}
+	}
+	_, resident := s.Resident[model]
+	return resident
+}
+
+// evaluateAuto scores every backend for req under policy and returns
+// the would-be decision. It never mutates anything.
+func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]backendSignals) autoDecision {
+	dec := autoDecision{ActualExpected: -1}
+	if req.HeaderPin {
+		// An explicit pin is an order (section 26.2): shadow records
+		// agreement and scores nothing.
+		dec.Backend, dec.Model = req.ActualBackend, req.ActualServed
+		dec.TopFactor = "explicit X-Backend pin — shadow does not second-guess a pin"
+		return dec
+	}
+	estOut := req.EstOutputTokens
+	if estOut <= 0 {
+		estOut = defaultEstOutputTokens
+	}
+
+	// For an explicit model, candidacy needs observable evidence the
+	// backend can serve it. When no backend has any, shadow keeps
+	// the actual route rather than inventing an inventory.
+	explicit := req.Requested != "" && req.Role == ""
+	anyEvidence := false
+	if explicit {
+		for _, name := range c.BackendNames() {
+			if c.canServeExplicit(name, req.Requested, sig[name]) {
+				anyEvidence = true
+				break
+			}
+		}
+		if !anyEvidence {
+			dec.Backend, dec.Model = req.ActualBackend, req.ActualServed
+			dec.TopFactor = "no backend has observable evidence of the explicit model — shadow keeps the actual route (pass-through)"
+			return dec
+		}
+	}
+
+	for _, name := range c.BackendNames() {
+		b := c.Backends[name]
+		s := sig[name]
+		cand := autoCandidate{Backend: name}
+
+		// The model this backend would serve.
+		switch {
+		case req.Role != "":
+			cand.Model = c.Roles[req.Role].Model(name)
+		case explicit:
+			cand.Model = req.Requested // pass-through: never a different model
+		default:
+			cand.Model = b.DefaultModel
+		}
+
+		if explicit && !c.canServeExplicit(name, req.Requested, s) {
+			cand.Excluded = "no observable evidence it serves the explicit model"
+			dec.Candidates = append(dec.Candidates, cand)
+			continue
+		}
+
+		// Engine groups (section 25): a grouped backend whose engine
+		// is not the group's resident cannot have the model resident;
+		// choosing it costs a swap. Its queue includes its group
+		// peers' in-flight requests — they share one GPU.
+		groupPeers := 0
+		swap := false
+		if b.Group != "" {
+			for _, other := range c.BackendNames() {
+				if other != name && c.Backends[other].Group == b.Group {
+					groupPeers += sig[other].InFlight
+				}
+			}
+			if s.GroupResident != "" && s.GroupResident != name {
+				swap = true
+			}
+		}
+
+		// Residency: the served model loaded on this backend. A
+		// non-resident grouped backend reports down (it is stopped),
+		// which is a swap, not a wake.
+		_, resident := s.Resident[cand.Model]
+		cand.Resident = resident && !swap
+
+		// Fit ceiling (section 26.5): a model whose observed
+		// footprint exceeds the backend's configured VRAM is not a
+		// candidate, unless the policy allows spill. The footprint
+		// is the size_vram a backend actually reported for the
+		// model — the only VRAM need gondola can observe. With no
+		// observation there is no exclusion: gondola does not guess
+		// a model's size from its name.
+		if b.VRAMGB > 0 && !policy.AllowSpill {
+			size := observedModelBytes(cand.Model, sig)
+			if size > int64(b.VRAMGB)*(1<<30) {
+				cand.Excluded = fmt.Sprintf("model needs ~%.1f GiB, backend vram_gb=%d (fit ceiling)", float64(size)/(1<<30), b.VRAMGB)
+				dec.Candidates = append(dec.Candidates, cand)
+				continue
+			}
+		}
+
+		// Wake guardrail: a down backend is a candidate only when
+		// this request's role may wake it and it has a MAC. Light
+		// roles are not in wake_for_roles by default, so they never
+		// wake the big machine (the phase-1 game veto).
+		if !s.Up && !swap {
+			if b.MAC == "" {
+				cand.Excluded = "backend down and has no MAC to wake it"
+				dec.Candidates = append(dec.Candidates, cand)
+				continue
+			}
+			if !policy.canWake(req.Role) {
+				cand.Excluded = fmt.Sprintf("backend down and role %q may not wake it", roleOrNone(req.Role))
+				dec.Candidates = append(dec.Candidates, cand)
+				continue
+			}
+			cand.WakeSec = policy.WakePenaltySec
+		}
+
+		// Scoring (section 26.4): expected time is queue wait +
+		// cold-load (or swap) penalty + wake penalty + estimated
+		// generation time at the measured (or prior) rate.
+		tps := tierTPS(b.Tier)
+		if measured, ok := s.TPS[cand.Model]; ok && measured > 0 {
+			tps = measured
+		}
+		cand.TPS = tps
+		cand.GenSec = float64(estOut) / tps
+		cand.QueueSec = float64(s.InFlight+groupPeers) * cand.GenSec
+		switch {
+		case cand.Resident:
+			cand.ColdSec = 0
+		case swap:
+			cand.ColdSec = policy.SwapPenaltySec
+		default:
+			cand.ColdSec = policy.ColdLoadPenaltySec
+		}
+		cand.Expected = cand.QueueSec + cand.ColdSec + cand.WakeSec + cand.GenSec
+		dec.Candidates = append(dec.Candidates, cand)
+	}
+
+	// Winner: lowest expected time among scored candidates.
+	best := -1
+	for i := range dec.Candidates {
+		cand := &dec.Candidates[i]
+		if cand.Backend == req.ActualBackend && cand.Excluded == "" {
+			dec.ActualExpected, dec.HasActual = cand.Expected, true
+		}
+		if cand.Excluded != "" {
+			continue
+		}
+		if best < 0 || cand.Expected < dec.Candidates[best].Expected {
+			best = i
+		}
+	}
+	if best < 0 {
+		dec.NoCandidate = true
+		dec.TopFactor = "no eligible candidate — auto would fail loudly, no substitution"
+		return dec
+	}
+	winner := dec.Candidates[best]
+	dec.Backend, dec.Model = winner.Backend, winner.Model
+
+	// Anti-flap (section 26.5): the challenger must beat the
+	// actually-routed backend by the configured margin, or shadow
+	// keeps the incumbent.
+	if dec.HasActual && winner.Backend != req.ActualBackend {
+		margin := dec.ActualExpected * float64(policy.MinSavingPct) / 100
+		if winner.Expected > dec.ActualExpected-margin {
+			dec.AntiFlap = true
+			dec.Backend, dec.Model = req.ActualBackend, req.ActualServed
+			dec.TopFactor = fmt.Sprintf("anti-flap: %s beats %s by less than the %d%% margin — shadow keeps %s",
+				winner.Backend, req.ActualBackend, policy.MinSavingPct, req.ActualBackend)
+			return dec
+		}
+	}
+	dec.TopFactor = topFactor(dec, winner, req)
+	return dec
+}
+
+func roleOrNone(role string) string {
+	if role == "" {
+		return "(none)"
+	}
+	return role
+}
+
+// topFactor names the dominant reason the winner won, comparing its
+// terms against the actually-routed candidate's when there is one.
+func topFactor(dec autoDecision, winner autoCandidate, req autoRequest) string {
+	if winner.Backend == req.ActualBackend {
+		if winner.Resident {
+			return fmt.Sprintf("auto agrees with the actual route — model resident on %s, lowest expected time", winner.Backend)
+		}
+		return fmt.Sprintf("auto agrees with the actual route — %s has the lowest expected time", winner.Backend)
+	}
+	var actual *autoCandidate
+	for i := range dec.Candidates {
+		if dec.Candidates[i].Backend == req.ActualBackend && dec.Candidates[i].Excluded == "" {
+			actual = &dec.Candidates[i]
+			break
+		}
+	}
+	if actual == nil {
+		return fmt.Sprintf("%s won — the actual backend %s was not an eligible candidate", winner.Backend, req.ActualBackend)
+	}
+	type diff struct {
+		name string
+		d    float64
+		text string
+	}
+	diffs := []diff{
+		{"queue", actual.QueueSec - winner.QueueSec,
+			fmt.Sprintf("%s busy (in-flight load), %s idle", actual.Backend, winner.Backend)},
+		{"cold", actual.ColdSec - winner.ColdSec,
+			fmt.Sprintf("model resident on %s, cold on %s", winner.Backend, actual.Backend)},
+		{"wake", actual.WakeSec - winner.WakeSec,
+			fmt.Sprintf("%s is awake, %s would need a wake", winner.Backend, actual.Backend)},
+		{"gen", actual.GenSec - winner.GenSec,
+			fmt.Sprintf("%s generates faster for this model (%.0f vs %.0f tok/s)", winner.Backend, winner.TPS, actual.TPS)},
+	}
+	sort.Slice(diffs, func(i, j int) bool { return diffs[i].d > diffs[j].d })
+	if diffs[0].d > 0 {
+		return fmt.Sprintf("%s won — %s", winner.Backend, diffs[0].text)
+	}
+	return fmt.Sprintf("%s won on expected time", winner.Backend)
+}
+
+// formatShadow renders one decision as the single SHADOW log line
+// and, in its second return, the shorter reason stored on the
+// activity entry. Both carry the candidates, every score term, the
+// would-be winner, and the top factor, so the shadow log is gradable
+// against what actually happened (section 26.6).
+func formatShadow(modeName string, req autoRequest, dec autoDecision) (line, activity string) {
+	parts := make([]string, 0, len(dec.Candidates))
+	for _, cand := range dec.Candidates {
+		if cand.Excluded != "" {
+			parts = append(parts, fmt.Sprintf("%s:excluded(%s)", cand.Backend, cand.Excluded))
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s:%.1fs(queue=%.1f cold=%.1f wake=%.1f gen=%.1f)",
+			cand.Backend, cand.Expected, cand.QueueSec, cand.ColdSec, cand.WakeSec, cand.GenSec))
+	}
+	actualEst := "n/a"
+	if dec.HasActual {
+		actualEst = fmt.Sprintf("%.1fs", dec.ActualExpected)
+	}
+	would := dec.Backend + "/" + dec.Model
+	if dec.NoCandidate {
+		would = "none"
+	}
+	change := dec.Backend != "" && dec.Backend != req.ActualBackend
+	line = fmt.Sprintf("SHADOW mode=%s model=%s would=%s actual=%s/%s actual_est=%s change=%v factor=%q candidates=[%s]",
+		modeName, req.Requested, would, req.ActualBackend, req.ActualServed, actualEst, change, dec.TopFactor, strings.Join(parts, " "))
+	activity = fmt.Sprintf("shadow: would %s — %s", would, dec.TopFactor)
+	return line, activity
+}
+
+const defaultEstOutputTokens = 512
+
+// estimateRequestTokens estimates a request's input size and its
+// requested output size from the raw body. Input is the message /
+// prompt text at ~4 bytes per token. Output is the explicit
+// num_predict / max_tokens when present, else the default estimate.
+// Estimates only — they feed scoring, never routing.
+func estimateRequestTokens(raw []byte) (input, output int) {
+	output = defaultEstOutputTokens
+	if len(raw) == 0 {
+		return 0, output
+	}
+	var body struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+		Prompt  json.RawMessage `json:"prompt"`
+		Options struct {
+			NumPredict int `json:"num_predict"`
+		} `json:"options"`
+		MaxTokens         int `json:"max_tokens"`
+		MaxCompletionToks int `json:"max_completion_tokens"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return len(raw) / 4, output
+	}
+	textBytes := 0
+	for _, m := range body.Messages {
+		if t := messageText(m.Content); t != "" {
+			textBytes += len(t)
+		} else {
+			textBytes += len(m.Content)
+		}
+	}
+	if len(body.Prompt) > 0 {
+		var p string
+		if err := json.Unmarshal(body.Prompt, &p); err == nil {
+			textBytes += len(p)
+		}
+	}
+	input = textBytes / 4
+	switch {
+	case body.Options.NumPredict > 0:
+		output = body.Options.NumPredict
+	case body.MaxTokens > 0:
+		output = body.MaxTokens
+	case body.MaxCompletionToks > 0:
+		output = body.MaxCompletionToks
+	}
+	return input, output
+}
+
+// --- runtime wiring: in-flight counts and signal snapshots ---
+
+// inflightCounter tracks gondola's own routed-but-unfinished
+// requests per backend (section 26.3).
+type inflightCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func newInflightCounter() *inflightCounter { return &inflightCounter{counts: map[string]int{}} }
+
+func (c *inflightCounter) inc(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.counts[name]++
+}
+
+func (c *inflightCounter) dec(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.counts[name] > 0 {
+		c.counts[name]--
+	}
+}
+
+func (c *inflightCounter) get(name string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[name]
+}
+
+// signalCacheTTL bounds how stale a shadow signal snapshot may be;
+// it also bounds the probe cost shadow adds to the fleet (probes run
+// in a shadow goroutine, never on the response path).
+const signalCacheTTL = 10 * time.Second
+
+type signalCache struct {
+	mu  sync.Mutex
+	at  time.Time
+	sig map[string]backendSignals
+}
+
+// snapshotSignals returns a cached-or-fresh snapshot of every
+// backend's observable state. Probes use short timeouts and run in
+// parallel. A backend that does not answer is simply down.
+func (d *Dispatcher) snapshotSignals() map[string]backendSignals {
+	d.sigCache.mu.Lock()
+	defer d.sigCache.mu.Unlock()
+	if d.sigCache.sig != nil && time.Since(d.sigCache.at) < signalCacheTTL {
+		return d.sigCache.sig
+	}
+	probe := &http.Client{Timeout: 2 * time.Second}
+	out := map[string]backendSignals{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, name := range d.cfg.BackendNames() {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			b := d.cfg.Backends[name]
+			s := backendSignals{Resident: map[string]int64{}, TPS: map[string]float64{}}
+			s.Up = reachable(probe, b)
+			if s.Up && !b.IsOpenAI() {
+				s.Resident = fetchResident(probe, b)
+			}
+			if b.Group != "" {
+				if g, ok := d.groups[b.Group]; ok {
+					g.stateMu.Lock()
+					s.GroupResident = g.resident
+					g.stateMu.Unlock()
+				}
+				// An openai grouped backend serves exactly its
+				// default model, and only while it is the group's
+				// resident engine.
+				if b.IsOpenAI() && s.GroupResident == name {
+					s.Resident[b.DefaultModel] = 0
+				}
+			}
+			s.InFlight = d.inflight.get(name)
+			mu.Lock()
+			out[name] = s
+			mu.Unlock()
+		}(name)
+	}
+	wg.Wait()
+	// Measured throughput (section 20) from the activity ring.
+	summary := throughputSummary(d.activity.recent(activityCapacity))
+	if rows, ok := summary["by_backend_model"].([]map[string]any); ok {
+		for _, row := range rows {
+			backend, _ := row["backend"].(string)
+			model, _ := row["model"].(string)
+			tps, _ := row["avg_tok_per_sec"].(float64)
+			if s, ok := out[backend]; ok && tps > 0 {
+				s.TPS[model] = tps
+			}
+		}
+	}
+	d.sigCache.at = time.Now()
+	d.sigCache.sig = out
+	return out
+}
+
+// fetchResident reads a backend's /api/ps: the models it currently
+// holds, with their VRAM footprints.
+func fetchResident(client *http.Client, b BackendCfg) map[string]int64 {
+	out := map[string]int64{}
+	resp, err := client.Get(strings.TrimRight(b.URL, "/") + "/api/ps")
+	if err != nil {
+		return out
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return out
+	}
+	var body struct {
+		Models []struct {
+			Name     string `json:"name"`
+			SizeVRAM int64  `json:"size_vram"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return out
+	}
+	for _, m := range body.Models {
+		out[m.Name] = m.SizeVRAM
+	}
+	return out
+}
+
+// shadowLog evaluates the auto policy for one routed request and
+// records the verdict: a SHADOW line on stdout and the reason on the
+// request's activity entry. It runs in its own goroutine, after the
+// real decision, and can neither delay nor alter the route. When no
+// mode declares `policy: auto`, it does nothing at all.
+func (d *Dispatcher) shadowLog(entryID uint64, modeName string, req autoRequest) {
+	policy, ok := d.cfg.AutoPolicy()
+	if !ok {
+		return
+	}
+	go func() {
+		dec := d.cfg.evaluateAuto(policy, req, d.snapshotSignals())
+		line, activity := formatShadow(modeName, req, dec)
+		d.logf("%s", line)
+		if entryID != 0 {
+			d.activity.setShadow(entryID, activity)
+		}
+	}()
+}

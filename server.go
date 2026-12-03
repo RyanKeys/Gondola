@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const version = "0.10.0"
+const version = "0.11.0"
 
 // Dispatcher is the running proxy.
 type Dispatcher struct {
@@ -21,6 +21,8 @@ type Dispatcher struct {
 	activity *activityLog
 	groups   map[string]*groupState // engine groups (section 25)
 	cfgPath  string                 // config file on disk, for the web UI editor (section 15)
+	inflight *inflightCounter       // routed-but-unfinished requests per backend (section 26)
+	sigCache signalCache            // shadow signal snapshots (section 26)
 }
 
 func NewDispatcher(cfg *Config) *Dispatcher {
@@ -31,6 +33,7 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 		client:   &http.Client{},
 		activity: newActivityLog(),
 		groups:   buildGroups(cfg),
+		inflight: newInflightCounter(),
 	}
 }
 
@@ -216,6 +219,24 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	// Shadow auto routing (section 26): from here on the request is
+	// counted in-flight for its backend, and each recorded route
+	// entry gets a shadow verdict. Neither can alter the decision
+	// above — dec is final, and shadow evaluation runs in its own
+	// goroutine after the entry exists.
+	inTok, outTok := estimateRequestTokens(raw)
+	shadowRole := ""
+	if _, isRole := d.cfg.Roles[model]; isRole {
+		shadowRole = model
+	}
+	shadowReq := autoRequest{
+		Requested: model, Role: shadowRole,
+		ActualBackend: dec.Backend, ActualServed: dec.ServedModel,
+		HeaderPin:      r.Header.Get("X-Backend") != "",
+		EstInputTokens: inTok, EstOutputTokens: outTok,
+	}
+	d.inflight.inc(dec.Backend)
+	defer d.inflight.dec(dec.Backend)
 	if dec.Rewritten {
 		d.logf("REWRITE model=%s -> %s (backend=%s mode=%s)", model, dec.ServedModel, dec.Backend, modeName)
 		var body map[string]any
@@ -232,7 +253,8 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		// only. Anything else fails loudly — never a silent
 		// translation between dialects.
 		d.logf("ROUTE mode=%s model=%s -> %s DIALECT-MISMATCH path=%s", modeName, model, dec.Backend, path)
-		d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadRequest, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "dialect mismatch", Input: preview})
+		entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadRequest, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "dialect mismatch", Input: preview})
+		d.shadowLog(entryID, modeName, shadowReq)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("backend %s speaks the openai dialect; only /v1/chat/completions is proxied to openai backends", dec.Backend)})
 		return
 	}
@@ -245,14 +267,16 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		unlock := d.lockGroup(dec.Backend)
 		defer unlock()
 		if err := d.ensureResident(dec.Backend); err != nil {
-			d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "engine swap failed", Input: preview})
+			entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "engine swap failed", Input: preview})
+			d.shadowLog(entryID, modeName, shadowReq)
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
 		}
 	}
 	if !d.ensureUp(dec.Backend, mode) {
 		d.logf("ROUTE mode=%s model=%s -> %s FAILED (unreachable, wake allowed=%v)", modeName, model, dec.Backend, mode.Wake)
-		d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "backend unreachable", Input: preview})
+		entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "backend unreachable", Input: preview})
+		d.shadowLog(entryID, modeName, shadowReq)
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "backend unreachable: " + dec.Backend})
 		return
 	}
@@ -280,7 +304,8 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	resp, err := d.client.Do(upReq)
 	if err != nil {
 		d.logf("ROUTE mode=%s model=%s -> %s CONNECT-FAIL %v", modeName, model, dec.Backend, err)
-		d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "backend connect failed", Input: preview})
+		entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "backend connect failed", Input: preview})
+		d.shadowLog(entryID, modeName, shadowReq)
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "backend connect failed"})
 		return
 	}
@@ -289,6 +314,7 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	d.logf("ROUTE mode=%s model=%s -> %s path=%s status=%d ttfb_ms=%d",
 		modeName, model, dec.Backend, path, resp.StatusCode, ttfbMs)
 	entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: resp.StatusCode, Rewritten: dec.Rewritten, Ms: ttfbMs, Input: preview})
+	d.shadowLog(entryID, modeName, shadowReq)
 	for k, vs := range resp.Header {
 		lk := strings.ToLower(k)
 		if lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
