@@ -4,6 +4,46 @@ All notable changes to gondola are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions match the
 `version` constant in the code and the GitHub release tags.
 
+## [0.13.0] — 2026-12-02
+
+### Added
+
+- **Model auto-selection, Phase 1** (SPEC §27): in a
+  `policy: auto` mode, a request that names no model and no role
+  (`model` absent, empty, or `"auto"`) is now classified into a
+  role class — `utility`, `brain`, or `coder` — and the chosen
+  class feeds the §26 scorer, which picks the machine.
+  Classification is deterministic and adds no latency: hard
+  rules in order (tool payloads floor at `brain`, and go to
+  `coder` on code-editing signals; code fences, diffs, stack
+  traces, or code-dominant messages go to `coder`; context fit
+  escalates to a class whose models can hold the prompt; short
+  and simple goes to `utility`), then a scored fallback whose
+  ties resolve to `brain`. Every verdict logs a `CLASSIFY` line
+  with its deciding features, and the activity entry records the
+  class and rule. The `X-Min-Class` header lets a caller floor
+  the class (`brain`/`coder`; `heavy` accepted as the coder
+  alias) — classification may land at or above the floor, never
+  below. The auto policy block gains `classify_short_tokens`
+  (default 120). The Phase 2 classifier assist (§27.5) is
+  specced but not built.
+- **Response-completion activity entries** (SPEC §27.9): every
+  routed request that receives a response gains a paired
+  `response` entry in the console's activity feed when the
+  response finishes — backend, model, status, total elapsed
+  time, and token counts where the backend reported them
+  (streamed responses without usage report the chunk count
+  instead). Recorded after delivery completes; the response
+  itself is never delayed or altered.
+
+### Guardrails kept
+
+- Classification never touches a request that names a model or
+  a role, never fires under an `X-Backend` pin, and never fires
+  outside an auto mode — in a non-auto mode, `"auto"` is still
+  an ordinary model name, passed through as before. Named,
+  role, and pinned routing is byte-identical to 0.12.0.
+
 ## [0.12.0] — 2026-12-02
 
 ### Added

@@ -111,23 +111,28 @@ type ModeCfg struct {
 // backend's expected time by at least this percentage to be the
 // would-be winner. AllowSpill lifts the VRAM fit ceiling. The three
 // penalty fields are the scoring constants, in seconds; zero means
-// the documented default.
+// the documented default. ClassifyShortTokens is the section 27
+// short-and-simple threshold: a model-less request whose latest user
+// message estimates under it (with a short history, no tools, no
+// code) classifies as utility.
 type AutoCfg struct {
-	WakeForRoles       []string `yaml:"wake_for_roles" json:"wake_for_roles,omitempty"`
-	MinSavingPct       int      `yaml:"min_saving_pct" json:"min_saving_pct,omitempty"`
-	AllowSpill         bool     `yaml:"allow_spill" json:"allow_spill,omitempty"`
-	WakePenaltySec     float64  `yaml:"wake_penalty_sec" json:"wake_penalty_sec,omitempty"`
-	ColdLoadPenaltySec float64  `yaml:"cold_load_penalty_sec" json:"cold_load_penalty_sec,omitempty"`
-	SwapPenaltySec     float64  `yaml:"swap_penalty_sec" json:"swap_penalty_sec,omitempty"`
+	WakeForRoles        []string `yaml:"wake_for_roles" json:"wake_for_roles,omitempty"`
+	MinSavingPct        int      `yaml:"min_saving_pct" json:"min_saving_pct,omitempty"`
+	AllowSpill          bool     `yaml:"allow_spill" json:"allow_spill,omitempty"`
+	WakePenaltySec      float64  `yaml:"wake_penalty_sec" json:"wake_penalty_sec,omitempty"`
+	ColdLoadPenaltySec  float64  `yaml:"cold_load_penalty_sec" json:"cold_load_penalty_sec,omitempty"`
+	SwapPenaltySec      float64  `yaml:"swap_penalty_sec" json:"swap_penalty_sec,omitempty"`
+	ClassifyShortTokens int      `yaml:"classify_short_tokens" json:"classify_short_tokens,omitempty"`
 }
 
 // Auto-policy defaults (section 26.4), applied by validation when a
 // policy leaves a field at zero.
 const (
-	defaultMinSavingPct       = 20
-	defaultWakePenaltySec     = 20.0
-	defaultColdLoadPenaltySec = 30.0
-	defaultSwapPenaltySec     = 45.0
+	defaultMinSavingPct        = 20
+	defaultWakePenaltySec      = 20.0
+	defaultColdLoadPenaltySec  = 30.0
+	defaultSwapPenaltySec      = 45.0
+	defaultClassifyShortTokens = 120
 )
 
 // withDefaults returns the policy with every zero field replaced by
@@ -147,6 +152,9 @@ func (a AutoCfg) withDefaults() AutoCfg {
 	}
 	if a.SwapPenaltySec == 0 {
 		a.SwapPenaltySec = defaultSwapPenaltySec
+	}
+	if a.ClassifyShortTokens == 0 {
+		a.ClassifyShortTokens = defaultClassifyShortTokens
 	}
 	return a
 }
@@ -352,6 +360,9 @@ func (c *Config) validate() error {
 				}
 				if a.WakePenaltySec < 0 || a.ColdLoadPenaltySec < 0 || a.SwapPenaltySec < 0 {
 					return fmt.Errorf("config: mode %q: auto penalties must not be negative", name)
+				}
+				if a.ClassifyShortTokens < 0 {
+					return fmt.Errorf("config: mode %q: auto classify_short_tokens must not be negative", name)
 				}
 			}
 		default:

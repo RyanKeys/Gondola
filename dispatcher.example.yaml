@@ -42,7 +42,9 @@ modes:
   # gondola log what the policy WOULD have chosen for every request
   # in other modes (shadow), and SELECTING this mode makes the
   # policy steer live — each request is scored and routed to the
-  # best backend, with this mode's default as the fallback.
+  # best backend, with this mode's default as the fallback. In the
+  # selected auto mode, a request that names no model is also
+  # classified into a role class first (section 27).
   # Backends may also declare vram_gb and tier (light|heavy) to
   # feed it.
   # auto:
@@ -52,6 +54,7 @@ modes:
   #   auto:
   #     wake_for_roles: [coder, heavy]
   #     min_saving_pct: 20
+  #     classify_short_tokens: 120  # section 27: model-less requests under this estimate classify as utility
   away:
     default: secondary
     wake: true

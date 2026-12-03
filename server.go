@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const version = "0.12.0"
+const version = "0.13.0"
 
 // Dispatcher is the running proxy.
 type Dispatcher struct {
@@ -214,15 +214,34 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		model = probe.Model
 	}
 	preview := inputPreview(raw)
-	dec, err := d.cfg.Resolve(model, r.Header.Get("X-Backend"), mode)
+	// Model auto-selection (section 27): in a `policy: auto` mode, a
+	// request that named nothing — model absent, empty, or "auto" —
+	// on a chat-shaped path, unpinned, is classified into a role
+	// class, and that class is what routes (Resolve, then the
+	// section 26 scorer, see it as a role request). A named model or
+	// role, a pin, and every other path are untouched: routeModel
+	// stays the requested model and routing is exactly v0.12.0.
+	routeModel := model
+	var cls *classification
+	if policy, isAuto := mode.autoPolicy(); isAuto && r.Header.Get("X-Backend") == "" &&
+		(model == "" || model == "auto") &&
+		(path == "/v1/chat/completions" || path == "/api/chat" || path == "/api/generate") {
+		res := d.cfg.classifyRequest(policy, parseClassifyInput(raw, r.Header.Get("X-Min-Class")))
+		if res.Class != "" {
+			cls = &res
+			routeModel = res.Class
+			d.logf("%s", formatClassify(model, res))
+		}
+	}
+	dec, err := d.cfg.Resolve(routeModel, r.Header.Get("X-Backend"), mode)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 	inTok, outTok := estimateRequestTokens(raw)
 	shadowRole := ""
-	if _, isRole := d.cfg.Roles[model]; isRole {
-		shadowRole = model
+	if _, isRole := d.cfg.Roles[routeModel]; isRole {
+		shadowRole = routeModel
 	}
 	// Live auto steering (section 26.10): when the CURRENT mode
 	// declares `policy: auto` and no X-Backend pin orders the route,
@@ -239,11 +258,11 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	if _, isAuto := mode.autoPolicy(); isAuto && r.Header.Get("X-Backend") == "" {
 		liveAuto = true
 		liveReq := autoRequest{
-			Requested: model, Role: shadowRole,
+			Requested: routeModel, Role: shadowRole,
 			EstInputTokens: inTok, EstOutputTokens: outTok,
 		}
-		liveDec := d.cfg.liveAutoDecision(mode, model, shadowRole, outTok, d.snapshotSignals())
-		steeredDec, steered := decisionFromAuto(liveDec, dec, model)
+		liveDec := d.cfg.liveAutoDecision(mode, routeModel, shadowRole, outTok, d.snapshotSignals())
+		steeredDec, steered := decisionFromAuto(liveDec, dec, routeModel)
 		autoLine, autoActivity = formatAuto(modeName, liveReq, liveDec, steeredDec, steered)
 		dec = steeredDec
 	}
@@ -262,7 +281,13 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		if liveAuto {
 			d.logf("%s", autoLine)
 			if entryID != 0 {
-				d.activity.setShadow(entryID, autoActivity)
+				text := autoActivity
+				if cls != nil {
+					// The activity entry records the section 27
+					// class and rule alongside the auto verdict.
+					text = fmt.Sprintf("classify: class=%s via=%s — %s", cls.Class, cls.Via, autoActivity)
+				}
+				d.activity.setShadow(entryID, text)
 			}
 			return
 		}
@@ -348,6 +373,21 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		modeName, model, dec.Backend, path, resp.StatusCode, ttfbMs)
 	entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: resp.StatusCode, Rewritten: dec.Rewritten, Ms: ttfbMs, Input: preview})
 	recordVerdict(entryID)
+	// Response completion (section 27.9): when the body has fully
+	// streamed back, the route entry is finalized and a paired
+	// "response" entry records the measured outcome. finish runs
+	// only after delivery ends, on either exit from the copy loop,
+	// so it can never delay or alter the response.
+	routeEntry := activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: resp.StatusCode, Rewritten: dec.Rewritten}
+	tail := &tailBuf{max: 64 * 1024}
+	firstByteMs := int64(-1)
+	chunks := 0
+	finish := func() {
+		totalMs := time.Since(t0).Milliseconds()
+		tp := observeThroughput(path, tail.Bytes(), totalMs, firstByteMs)
+		d.activity.complete(entryID, totalMs, tp)
+		d.activity.addResponse(routeEntry, totalMs, tp, chunks)
+	}
 	for k, vs := range resp.Header {
 		lk := strings.ToLower(k)
 		if lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
@@ -359,15 +399,15 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	}
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
-	tail := &tailBuf{max: 64 * 1024}
-	firstByteMs := int64(-1)
 	buf := make([]byte, 32*1024)
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
+				finish()
 				return
 			}
+			chunks++
 			if firstByteMs < 0 {
 				firstByteMs = time.Since(t0).Milliseconds()
 			}
@@ -377,8 +417,7 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 			}
 		}
 		if rerr != nil {
-			totalMs := time.Since(t0).Milliseconds()
-			d.activity.complete(entryID, totalMs, observeThroughput(path, tail.Bytes(), totalMs, firstByteMs))
+			finish()
 			return
 		}
 	}
