@@ -4,6 +4,20 @@ All notable changes to gondola are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions match the
 `version` constant in the code and the GitHub release tags.
 
+## [0.13.1] — 2026-12-02
+
+### Fixed
+
+- **§27 short-simple exemption**: `hard:short-simple` no longer
+  fires when the latest user message carries reasoning signals
+  (the scored fallback's reasoning-keyword set). A short ask for
+  analysis, a comparison, or a plan — e.g. "compare the
+  tradeoffs of solar versus wind…" — now goes to the scored
+  fallback instead of being classified `utility` on length
+  alone. Messages with no reasoning signals are unchanged. The
+  CLASSIFY line's features gain `reason=N`, the reasoning-keyword
+  hit count that decided the path.
+
 ## [0.13.0] — 2026-12-02
 
 ### Added

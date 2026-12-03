@@ -98,8 +98,46 @@ func TestClassifyCodeSignals(t *testing.T) {
 func TestClassifyOneLineFactualIsUtility(t *testing.T) {
 	c := classifyTestConfig(t)
 	res := classifyBody(t, c, chatBody("What is the capital of France?"), "")
+	t.Log(formatClassify("auto", res))
 	if res.Class != "utility" || res.Via != "hard:short-simple" {
 		t.Fatalf("one-line factual: got %s via %s, want utility via hard:short-simple", res.Class, res.Via)
+	}
+	if res.Reasoning != 0 {
+		t.Fatalf("one-line factual: reasoning hits = %d, want 0", res.Reasoning)
+	}
+}
+
+func TestClassifyShortReasoningAskSkipsShortSimple(t *testing.T) {
+	c := classifyTestConfig(t)
+	// Live-battery regression (v0.13.0): this 51-token ask is
+	// under the short threshold, but it is dense in reasoning
+	// signals — rule 4 must not fire. The scored fallback weighs
+	// the signals and lands on brain.
+	res := classifyBody(t, c, chatBody("Compare the tradeoffs of solar versus wind power for a small desert town, considering installation cost, reliability, maintenance burden, land use, and intermittency in your analysis and planning"), "")
+	t.Log(formatClassify("auto", res))
+	if res.Via == "hard:short-simple" || res.Class == "utility" {
+		t.Fatalf("short reasoning ask: got %s via %s, want the scored fallback, not short-simple utility", res.Class, res.Via)
+	}
+	if res.Class != "brain" || !strings.HasPrefix(res.Via, "scored") {
+		t.Fatalf("short reasoning ask: got %s via %s, want brain via scored", res.Class, res.Via)
+	}
+	if res.Reasoning == 0 {
+		t.Fatal("short reasoning ask: reasoning feature not recorded in the verdict")
+	}
+}
+
+func TestClassifySingleWeakKeywordSkipsShortSimple(t *testing.T) {
+	c := classifyTestConfig(t)
+	// One reasoning keyword in an otherwise plain short question:
+	// the exemption still applies — the scored fallback decides,
+	// whatever its weights produce — and the hard rule never runs.
+	res := classifyBody(t, c, chatBody("Can you explain why the sky is blue?"), "")
+	t.Log(formatClassify("auto", res))
+	if res.Via == "hard:short-simple" {
+		t.Fatalf("single weak keyword: took hard:short-simple, want the scored fallback (got %s via %s)", res.Class, res.Via)
+	}
+	if !strings.HasPrefix(res.Via, "scored") {
+		t.Fatalf("single weak keyword: got %s via %s, want a scored verdict", res.Class, res.Via)
 	}
 }
 
@@ -204,7 +242,7 @@ func TestClassifyMinClassFloor(t *testing.T) {
 func TestFormatClassifyLine(t *testing.T) {
 	res := classification{Class: "coder", Via: "hard:code-fence", CodeRatio: 0.81, EstInput: 412, Messages: 1}
 	line := formatClassify("auto", res)
-	for _, want := range []string{"CLASSIFY model=auto", "class=coder", "via=hard:code-fence", "tools=false", "code=0.81", "len=412"} {
+	for _, want := range []string{"CLASSIFY model=auto", "class=coder", "via=hard:code-fence", "tools=false", "code=0.81", "reason=0", "len=412"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("CLASSIFY line %q missing %q", line, want)
 		}

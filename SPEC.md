@@ -1134,15 +1134,19 @@ rules, in order:
    class stands and routing serves or fails loudly as usual.
 4. Short and simple → utility: latest user message under the
    policy's `classify_short_tokens` (default 120), no tools, no
-   code, and a short history (≤ 4 messages).
+   code, and a short history (≤ 4 messages) — unless the message
+   carries strong reasoning signals (any hit from the scored
+   fallback's reasoning-keyword set), in which case the scored
+   fallback decides: a short question asking for analysis, a
+   comparison, or a plan is brain work at any length.
 
 Otherwise a scored fallback weighs prompt and history length,
 reasoning-keyword and code-keyword density, and the requested
 output size, with brain holding a prior as the safe generalist;
 ties and low margins resolve to brain. Every classification
 logs one line — `CLASSIFY model=auto class=coder
-via=hard:code-fence features=[tools=false code=0.81 len=412
-hist=1 maxtok=0]` — and the route's activity entry records the
+via=hard:code-fence features=[tools=false code=0.81 reason=0
+len=412 hist=1 maxtok=0]` — and the route's activity entry records the
 class and rule alongside the section 26 AUTO verdict.
 
 27.4 Caller floor. `X-Min-Class: brain` (or `coder`; `heavy` is
