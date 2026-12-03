@@ -88,11 +88,11 @@ func (r RoleTarget) Model(backend string) string {
 // default (benchmark isolation); TTL auto-returns to the default mode.
 //
 // Policy "auto" (section 26) marks a mode as defining an auto-routing
-// policy. In this release the policy is only ever evaluated in shadow
-// (see auto.go): defining an auto mode turns shadow evaluation on for
-// every request, and selecting the auto mode routes exactly like its
-// Default says — the policy never steers a request until a later,
-// separately approved enable.
+// policy. Defining an auto mode turns shadow evaluation on for every
+// request in other modes; selecting the auto mode makes the policy
+// steer, live (section 26.10): role and model-less requests go to
+// the backend the policy scores best, with the mode's Default as
+// the anti-flap incumbent and fallback.
 type ModeCfg struct {
 	Default         string            `yaml:"default" json:"default"`
 	Wake            bool              `yaml:"wake" json:"wake"`
@@ -162,20 +162,28 @@ func (a AutoCfg) canWake(role string) bool {
 	return false
 }
 
+// autoPolicy returns the mode's own auto policy with defaults
+// applied, and true when the mode declares `policy: auto`.
+func (m ModeCfg) autoPolicy() (AutoCfg, bool) {
+	if m.Policy != "auto" {
+		return AutoCfg{}, false
+	}
+	if m.Auto != nil {
+		return m.Auto.withDefaults(), true
+	}
+	return AutoCfg{}.withDefaults(), true
+}
+
 // AutoPolicy returns the config's auto-routing policy and true when
 // any mode declares `policy: auto`. When several do, the first in
 // mode-name order wins, for determinism. The returned policy has its
-// defaults applied.
+// defaults applied. This is the policy shadow evaluation uses; live
+// steering uses the current mode's own policy (ModeCfg.autoPolicy).
 func (c *Config) AutoPolicy() (AutoCfg, bool) {
 	for _, name := range c.ModeNames() {
-		m := c.Modes[name]
-		if m.Policy != "auto" {
-			continue
+		if p, ok := c.Modes[name].autoPolicy(); ok {
+			return p, true
 		}
-		if m.Auto != nil {
-			return m.Auto.withDefaults(), true
-		}
-		return AutoCfg{}.withDefaults(), true
 	}
 	return AutoCfg{}, false
 }
@@ -329,6 +337,9 @@ func (c *Config) validate() error {
 		switch m.Policy {
 		case "":
 		case "auto":
+			if m.PinDefaultModel {
+				return fmt.Errorf("config: mode %q: policy \"auto\" cannot be combined with pin_default_model (the policy chooses the served model per request)", name)
+			}
 			if m.Auto != nil {
 				a := m.Auto
 				for _, role := range a.WakeForRoles {

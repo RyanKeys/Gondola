@@ -4,6 +4,45 @@ All notable changes to gondola are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions match the
 `version` constant in the code and the GitHub release tags.
 
+## [0.12.0] — 2026-12-02
+
+### Added
+
+- **Auto routing goes live** (SPEC §26.10): when the CURRENT mode
+  declares `policy: auto`, the policy steers. Role and model-less
+  requests are routed to the backend the §26 scorer picks —
+  evaluated on the request path from the same observable signals —
+  serving that backend's role model or default. The mode's
+  `default` is the anti-flap incumbent: a challenger must beat it
+  by `min_saving_pct` or the default serves. Steered routes log an
+  `AUTO` line with the same candidate/score/factor detail as
+  `SHADOW` and record the auto reason on the activity entry.
+  Enabled at the operator's explicit order; the §26.7 shadow
+  grading gate was waived by the operator.
+
+### Guardrails kept, exactly as scored in shadow
+
+- Explicit-model requests are never substituted: the policy
+  chooses only among backends with observable evidence for the
+  exact model, and otherwise the normal route stands. `X-Backend`
+  pins are never steered. Light roles never wake a down backend,
+  and the mode's own `wake` switch still gates all waking. The
+  fit ceiling uses observed `size_vram` only. Steering into a
+  grouped backend goes through the §25 swap; a failed swap is the
+  existing loud 502 with no fallback. When the policy has no
+  eligible candidate, the request takes the mode's normal route.
+  Non-auto modes route byte-identically to 0.11.0, with SHADOW
+  logging unchanged.
+
+### Changed
+
+- The modes/settings view summarises a `policy: auto` mode as
+  routing per request by policy, naming its default as the
+  fallback/incumbent only — never as the backend all traffic is
+  assigned to. `policy: auto` combined with `pin_default_model`
+  is now a config error (the policy chooses the served model per
+  request).
+
 ## [0.11.0] — 2026-12-02
 
 ### Added
