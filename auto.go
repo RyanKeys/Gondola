@@ -10,13 +10,17 @@ import (
 	"time"
 )
 
-// Auto routing, shadow mode (SPEC.md section 26). The auto policy
-// scores every backend for a request and records what it WOULD have
-// chosen, with its reasons. It never steers a request: the routed
-// Decision always comes from Config.Resolve exactly as before, and
-// shadow evaluation runs after that decision, off the response path.
-// Enabling auto routing is a separate, later decision gated on
-// grading the shadow log this produces.
+// Auto routing (SPEC.md section 26). The auto policy scores every
+// backend for a request from the facts gondola can observe. In
+// shadow mode (the current mode does not declare the policy) it
+// records what it WOULD have chosen, with its reasons, and never
+// steers: the routed Decision always comes from Config.Resolve
+// exactly as before, and shadow evaluation runs after that
+// decision, off the response path. Since 26.10 the policy also
+// steers, live, when the CURRENT mode declares `policy: auto`:
+// the same scorer, evaluated on the request path before routing,
+// picks the backend (liveAutoDecision), and the mode's default
+// backend is the anti-flap incumbent it must beat.
 //
 // The scorer is a pure function of (config, policy, request, signals)
 // so the whole decision table is unit-testable without a network.
@@ -68,11 +72,16 @@ type autoDecision struct {
 	Backend        string // would-be winner ("" when NoCandidate)
 	Model          string
 	Candidates     []autoCandidate
-	ActualExpected float64 // expected time of the actually-routed candidate; -1 when it was not scored
+	ActualExpected float64 // expected time of the incumbent candidate; -1 when it was not scored
 	HasActual      bool
 	NoCandidate    bool
-	AntiFlap       bool // the raw winner lost to the incumbent under the min-saving margin
-	TopFactor      string
+	// KeepActual marks the verdicts that deliberately decline to
+	// choose: an explicit pin, and an explicit model no backend has
+	// observable evidence for. Live steering treats both (and
+	// NoCandidate) as "take the normal Resolve route".
+	KeepActual bool
+	AntiFlap   bool // the raw winner lost to the incumbent under the min-saving margin
+	TopFactor  string
 }
 
 // tierTPS is the generation-rate prior for a backend tier, used only
@@ -134,10 +143,11 @@ func (c *Config) canServeExplicit(name, model string, s backendSignals) bool {
 func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]backendSignals) autoDecision {
 	dec := autoDecision{ActualExpected: -1}
 	if req.HeaderPin {
-		// An explicit pin is an order (section 26.2): shadow records
-		// agreement and scores nothing.
+		// An explicit pin is an order (section 26.2): the policy
+		// records agreement and scores nothing.
 		dec.Backend, dec.Model = req.ActualBackend, req.ActualServed
-		dec.TopFactor = "explicit X-Backend pin — shadow does not second-guess a pin"
+		dec.KeepActual = true
+		dec.TopFactor = "explicit X-Backend pin — the policy does not second-guess a pin"
 		return dec
 	}
 	estOut := req.EstOutputTokens
@@ -159,7 +169,8 @@ func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]ba
 		}
 		if !anyEvidence {
 			dec.Backend, dec.Model = req.ActualBackend, req.ActualServed
-			dec.TopFactor = "no backend has observable evidence of the explicit model — shadow keeps the actual route (pass-through)"
+			dec.KeepActual = true
+			dec.TopFactor = "no backend has observable evidence of the explicit model — keeping the actual route (pass-through)"
 			return dec
 		}
 	}
@@ -287,14 +298,16 @@ func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]ba
 	dec.Backend, dec.Model = winner.Backend, winner.Model
 
 	// Anti-flap (section 26.5): the challenger must beat the
-	// actually-routed backend by the configured margin, or shadow
-	// keeps the incumbent.
+	// incumbent by the configured margin, or the incumbent serves.
+	// In shadow the incumbent is the actually-routed backend; live
+	// (26.10) it is the auto mode's default backend — the caller
+	// sets ActualBackend/ActualServed to the incumbent either way.
 	if dec.HasActual && winner.Backend != req.ActualBackend {
 		margin := dec.ActualExpected * float64(policy.MinSavingPct) / 100
 		if winner.Expected > dec.ActualExpected-margin {
 			dec.AntiFlap = true
 			dec.Backend, dec.Model = req.ActualBackend, req.ActualServed
-			dec.TopFactor = fmt.Sprintf("anti-flap: %s beats %s by less than the %d%% margin — shadow keeps %s",
+			dec.TopFactor = fmt.Sprintf("anti-flap: %s beats %s by less than the %d%% margin — keeping the incumbent %s",
 				winner.Backend, req.ActualBackend, policy.MinSavingPct, req.ActualBackend)
 			return dec
 		}
@@ -351,12 +364,9 @@ func topFactor(dec autoDecision, winner autoCandidate, req autoRequest) string {
 	return fmt.Sprintf("%s won on expected time", winner.Backend)
 }
 
-// formatShadow renders one decision as the single SHADOW log line
-// and, in its second return, the shorter reason stored on the
-// activity entry. Both carry the candidates, every score term, the
-// would-be winner, and the top factor, so the shadow log is gradable
-// against what actually happened (section 26.6).
-func formatShadow(modeName string, req autoRequest, dec autoDecision) (line, activity string) {
+// renderCandidates renders every candidate with its score terms
+// (or its exclusion reason) for the SHADOW and AUTO log lines.
+func renderCandidates(dec autoDecision) string {
 	parts := make([]string, 0, len(dec.Candidates))
 	for _, cand := range dec.Candidates {
 		if cand.Excluded != "" {
@@ -366,6 +376,15 @@ func formatShadow(modeName string, req autoRequest, dec autoDecision) (line, act
 		parts = append(parts, fmt.Sprintf("%s:%.1fs(queue=%.1f cold=%.1f wake=%.1f gen=%.1f)",
 			cand.Backend, cand.Expected, cand.QueueSec, cand.ColdSec, cand.WakeSec, cand.GenSec))
 	}
+	return strings.Join(parts, " ")
+}
+
+// formatShadow renders one decision as the single SHADOW log line
+// and, in its second return, the shorter reason stored on the
+// activity entry. Both carry the candidates, every score term, the
+// would-be winner, and the top factor, so the shadow log is gradable
+// against what actually happened (section 26.6).
+func formatShadow(modeName string, req autoRequest, dec autoDecision) (line, activity string) {
 	actualEst := "n/a"
 	if dec.HasActual {
 		actualEst = fmt.Sprintf("%.1fs", dec.ActualExpected)
@@ -376,9 +395,79 @@ func formatShadow(modeName string, req autoRequest, dec autoDecision) (line, act
 	}
 	change := dec.Backend != "" && dec.Backend != req.ActualBackend
 	line = fmt.Sprintf("SHADOW mode=%s model=%s would=%s actual=%s/%s actual_est=%s change=%v factor=%q candidates=[%s]",
-		modeName, req.Requested, would, req.ActualBackend, req.ActualServed, actualEst, change, dec.TopFactor, strings.Join(parts, " "))
+		modeName, req.Requested, would, req.ActualBackend, req.ActualServed, actualEst, change, dec.TopFactor, renderCandidates(dec))
 	activity = fmt.Sprintf("shadow: would %s — %s", would, dec.TopFactor)
 	return line, activity
+}
+
+// formatAuto renders one LIVE steering verdict (section 26.10) as
+// the single AUTO log line and the activity-entry reason. final is
+// the Decision the request actually took; steered says whether the
+// policy's choice is what final carries (false when the verdict was
+// to keep the normal route — anti-flap incumbent, no evidence, or
+// no eligible candidate).
+func formatAuto(modeName string, req autoRequest, dec autoDecision, final Decision, steered bool) (line, activity string) {
+	factor := dec.TopFactor
+	if dec.NoCandidate {
+		factor = "no eligible candidate — fell back to the mode's normal route, no substitution"
+	}
+	line = fmt.Sprintf("AUTO mode=%s model=%s chose=%s/%s steered=%v factor=%q candidates=[%s]",
+		modeName, req.Requested, final.Backend, final.ServedModel, steered, factor, renderCandidates(dec))
+	if steered {
+		activity = fmt.Sprintf("auto: steered to %s/%s — %s", final.Backend, final.ServedModel, factor)
+	} else {
+		activity = fmt.Sprintf("auto: kept %s/%s — %s", final.Backend, final.ServedModel, factor)
+	}
+	return line, activity
+}
+
+// liveAutoDecision evaluates the current mode's own auto policy for
+// one request, for LIVE steering (section 26.10). The anti-flap
+// incumbent is the mode's default backend: ActualBackend and
+// ActualServed are set to what the default would serve for this
+// request, so a challenger must beat the home base by the margin
+// or the default serves — a stable home base, no flapping between
+// backends on near-ties. The mode's own Wake switch still gates all
+// waking: when it is off, the policy's wake list is emptied before
+// scoring, so a down backend is simply not a candidate (the policy
+// may only narrow the mode's wake permission, never widen it).
+func (c *Config) liveAutoDecision(mode ModeCfg, model, role string, estOut int, sig map[string]backendSignals) autoDecision {
+	policy, _ := mode.autoPolicy()
+	if !mode.Wake {
+		policy.WakeForRoles = nil
+	}
+	incumbent := mode.Default
+	served := ""
+	switch {
+	case role != "":
+		served = c.Roles[role].Model(incumbent)
+	case model != "":
+		served = model
+	default:
+		served = c.Backends[incumbent].DefaultModel
+	}
+	req := autoRequest{
+		Requested: model, Role: role,
+		ActualBackend: incumbent, ActualServed: served,
+		EstOutputTokens: estOut,
+	}
+	return c.evaluateAuto(policy, req, sig)
+}
+
+// decisionFromAuto converts a live verdict into the Decision the
+// request takes. Verdicts that decline to choose (KeepActual,
+// NoCandidate) return the fallback — the normal Resolve outcome —
+// untouched, so an explicit model is never substituted and a
+// request the policy cannot place fails through the ordinary
+// routing path, loudly, exactly as it would have before auto. The
+// second return reports whether the returned Decision is the
+// policy's choice rather than the fallback kept.
+func decisionFromAuto(dec autoDecision, fallback Decision, requested string) (Decision, bool) {
+	if dec.KeepActual || dec.NoCandidate || dec.Backend == "" {
+		return fallback, false
+	}
+	d := Decision{Backend: dec.Backend, ServedModel: dec.Model, Rewritten: dec.Model != requested}
+	return d, d.Backend != fallback.Backend || d.ServedModel != fallback.ServedModel
 }
 
 const defaultEstOutputTokens = 512

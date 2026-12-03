@@ -38,10 +38,13 @@ modes:
   home:
     default: primary
     wake: false
-  # An auto-routing policy (section 26) runs in shadow: defining
-  # this mode makes gondola log what the policy WOULD have chosen
-  # for every request, without changing any routing. Backends may
-  # also declare vram_gb and tier (light|heavy) to feed it.
+  # An auto-routing policy (section 26): defining this mode makes
+  # gondola log what the policy WOULD have chosen for every request
+  # in other modes (shadow), and SELECTING this mode makes the
+  # policy steer live — each request is scored and routed to the
+  # best backend, with this mode's default as the fallback.
+  # Backends may also declare vram_gb and tier (light|heavy) to
+  # feed it.
   # auto:
   #   default: primary
   #   wake: true

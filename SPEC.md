@@ -915,7 +915,7 @@ per-backend and independent; a warm assertion against a
 non-resident grouped backend is skipped and logged — warm
 never triggers a swap.
 
-## 26. Auto routing — shadow mode (specified and built 2026-12-02)
+## 26. Auto routing — shadow mode (specified and built 2026-12-02; steering live since 26.10)
 
 Motivation: modes are blunt. Away sends everything to the big
 machine, home sends everything to the always-on box, and the
@@ -1030,3 +1030,55 @@ substitution); explicit-model pass-through under shadow; the
 outcomes are byte-identical with an auto policy defined versus
 not, across role, explicit, unknown-explicit, header-pinned, and
 model-less requests.
+
+26.10 Steering (live, v0.12.0). Steering is enabled at the
+operator's explicit order on 2026-12-02. The operator waived the
+26.7 shadow grading gate after seeing shadow run in production:
+no 100-request grading report precedes this enable, and the
+"shadow only" framing of 26.1 and the gate in 26.7 are superseded
+by this paragraph for the steering behaviour described here.
+Shadow itself is unchanged and continues in every non-auto mode.
+
+When the CURRENT mode declares `policy: auto`, the policy steers:
+role requests and model-less requests are routed to the backend
+the 26.4 scorer picks, evaluated on the request path from the
+same signal snapshot shadow uses (the 10 s cache bounds the probe
+cost), and the served model is the chosen backend's existing role
+resolution (4.2) or default. The mode's per-role assignments do
+not apply in an auto mode — the policy replaces them. Every
+guardrail in 26.5 applies as scored, with these live readings:
+
+- Anti-flap incumbent: the mode's `default` backend. A challenger
+  must beat the default's expected time by `min_saving_pct` or
+  the default serves — a stable home base, no flapping on
+  near-ties. (In shadow the incumbent remains the actually-routed
+  backend.)
+- Wake: the mode's own `wake` switch still gates all waking. When
+  it is off, the policy's wake list is emptied before scoring, so
+  a down backend is not a candidate; the policy may only narrow
+  the mode's wake permission, never widen it. Steering to a down
+  candidate the role may wake uses the ordinary wake path.
+- Explicit models: pass-through is unchanged. The policy chooses
+  only among backends with 26.2 observable evidence for the exact
+  model; with no evidence anywhere it declines and the normal
+  Resolve outcome stands.
+- Pins: an `X-Backend` header is never steered (and section 6's
+  resolution order is unchanged).
+- Groups: steering into a grouped backend flows through the
+  section 25 ensure/swap exactly as a normal route to it does; a
+  failed swap is the existing loud 502, with no fallback to
+  another backend.
+- No candidate: the request takes the mode's normal Resolve
+  route — which fails loudly at an unreachable backend exactly as
+  it would have before auto — never a substitute model.
+
+A steered (or policy-kept) route logs one `AUTO` line with the
+same candidate/score/factor detail as `SHADOW`, plus the chosen
+backend/model and whether the policy's choice is what served, and
+the activity entry records the auto reason in the same field.
+Modes without `policy: auto` route byte-identically to v0.11.0,
+with SHADOW logging unchanged. `policy: auto` combined with
+`pin_default_model` is a config error: the policy chooses the
+served model per request, so there is nothing to pin. The modes
+view summarises an auto mode as routing per request by policy,
+naming the default as fallback/incumbent only.

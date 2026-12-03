@@ -132,6 +132,9 @@ func describeMode(c *Config, modeName string) modeInfo {
 }
 
 func modeSummary(c *Config, modeName string, mode ModeCfg, info modeInfo) string {
+	if mode.Policy == "auto" {
+		return autoModeSummary(c, mode)
+	}
 	var parts []string
 	parts = append(parts, fmt.Sprintf("%s serves all unassigned traffic", mode.Default))
 	for _, bc := range info.Backends {
@@ -151,6 +154,29 @@ func modeSummary(c *Config, modeName string, mode ModeCfg, info modeInfo) string
 	}
 	if mode.PinDefaultModel {
 		parts = append(parts, "requests that do not name a role are pinned to the serving backend's default model")
+	}
+	if mode.TTL != "" {
+		parts = append(parts, fmt.Sprintf("returns to %s after %s", c.DefaultMode, mode.TTL))
+	}
+	return strings.Join(parts, ". ") + "."
+}
+
+// autoModeSummary summarises a `policy: auto` mode (section 26.10).
+// It must not borrow the fixed-assignment language of ordinary
+// modes: nothing is assigned to the default — the policy scores
+// every request and picks a backend per request, and the mode's
+// default is only the anti-flap incumbent and the fallback when
+// the policy declines to choose.
+func autoModeSummary(c *Config, mode ModeCfg) string {
+	parts := []string{
+		"routes each request by its auto policy — every backend is scored per request on residency, in-flight load, VRAM fit, and measured throughput, and the best score serves",
+		fmt.Sprintf("%s is the fallback default: it serves when no challenger beats it by the policy's margin, and when the policy has no eligible candidate", mode.Default),
+	}
+	if mode.Wake {
+		policy, _ := mode.autoPolicy()
+		parts = append(parts, fmt.Sprintf("asleep devices are woken only for %s requests", strings.Join(policy.WakeForRoles, ", ")))
+	} else {
+		parts = append(parts, "asleep devices are not woken")
 	}
 	if mode.TTL != "" {
 		parts = append(parts, fmt.Sprintf("returns to %s after %s", c.DefaultMode, mode.TTL))
