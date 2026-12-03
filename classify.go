@@ -362,6 +362,7 @@ type classification struct {
 	Via       string
 	HasTools  bool
 	CodeRatio float64
+	Reasoning int // reasoning-keyword hits in the latest user message
 	EstInput  int
 	Messages  int
 	MaxTokens int
@@ -377,6 +378,11 @@ func (c *Config) classifyRequest(policy AutoCfg, in classifyInput) classificatio
 		HasTools: in.HasTools, CodeRatio: latest.Ratio,
 		EstInput: in.EstInputTokens, Messages: in.NumMessages, MaxTokens: in.MaxTokens,
 	}
+	// Reasoning signals use the scored fallback's own keyword set
+	// (no second list): a message carrying any of them is never
+	// short-and-simple, however short it is — rule 4 yields and
+	// the scored fallback weighs the signals instead.
+	res.Reasoning = keywordHits(strings.ToLower(in.LatestUser), reasoningKeywords)
 	switch {
 	case in.HasTools && (in.toolCodeEditing() || latest.any() || analyzeCode(in.AllText).any()):
 		// Rule 1, coder branch: an agent turn whose tools or
@@ -393,8 +399,10 @@ func (c *Config) classifyRequest(policy AutoCfg, in classifyInput) classificatio
 		res.Class, res.Via = "coder", "hard:code-stack"
 	case latest.dominant():
 		res.Class, res.Via = "coder", "hard:code-dominant"
-	case in.LatestUserTokens < policy.ClassifyShortTokens && in.NumMessages <= 4:
-		// Rule 4: short and simple.
+	case res.Reasoning == 0 && in.LatestUserTokens < policy.ClassifyShortTokens && in.NumMessages <= 4:
+		// Rule 4: short and simple — and free of reasoning
+		// signals. A short question that asks for analysis, a
+		// comparison, or a plan is brain work at any length.
 		res.Class, res.Via = "utility", "hard:short-simple"
 	default:
 		res.Class, res.Via = scoredClass(in)
@@ -431,6 +439,6 @@ func formatClassify(requested string, res classification) string {
 	if requested == "" {
 		requested = "(none)"
 	}
-	return fmt.Sprintf("CLASSIFY model=%s class=%s via=%s features=[tools=%v code=%.2f len=%d hist=%d maxtok=%d]",
-		requested, res.Class, res.Via, res.HasTools, res.CodeRatio, res.EstInput, res.Messages, res.MaxTokens)
+	return fmt.Sprintf("CLASSIFY model=%s class=%s via=%s features=[tools=%v code=%.2f reason=%d len=%d hist=%d maxtok=%d]",
+		requested, res.Class, res.Via, res.HasTools, res.CodeRatio, res.Reasoning, res.EstInput, res.Messages, res.MaxTokens)
 }
