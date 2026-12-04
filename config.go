@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -43,6 +46,56 @@ type BackendCfg struct {
 	// means the neutral prior.
 	VRAMGB int    `yaml:"vram_gb" json:"vram_gb,omitempty"`
 	Tier   string `yaml:"tier" json:"tier,omitempty"`
+	// Serving is the llama.cpp router serving block (section 28):
+	// the per-model spawn parameters gondola desires, renders into
+	// the router's presets file, applies, and watches for drift.
+	// Nil on backends gondola does not serving-manage.
+	Serving *ServingCfg `yaml:"serving,omitempty" json:"serving,omitempty"`
+}
+
+// ServingCfg is one backend's serving block (section 28.4). Models
+// keys are router model ids (the names in the router's /models),
+// not gondola role names: serving is a property of the engine, not
+// of the routing. Tier "auto" applies through the backend's §25
+// agent channel (AgentURL/AgentToken); tier "manual" stages the
+// rendered preset for the operator to apply.
+type ServingCfg struct {
+	Tier           string                             `yaml:"tier" json:"tier"`
+	PresetPath     string                             `yaml:"preset_path" json:"preset_path"`
+	ExpectedMinCtx int                                `yaml:"expected_min_ctx" json:"expected_min_ctx,omitempty"`
+	Models         map[string]map[string]ServingParam `yaml:"models" json:"models"`
+}
+
+// ServingParam is one serving parameter value. Parameters are a
+// closed set of ints and strings (section 28.3); the value is held
+// as its literal text so YAML, JSON, preset rendering, and spawn
+// arguments all compare the same bytes. Unmarshal accepts a bare
+// number in JSON (the settings document may carry either form).
+type ServingParam string
+
+func (p *ServingParam) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.ScalarNode {
+		return fmt.Errorf("serving parameter value must be a scalar, got %q", value.Value)
+	}
+	*p = ServingParam(value.Value)
+	return nil
+}
+
+func (p *ServingParam) UnmarshalJSON(raw []byte) error {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		*p = ServingParam(s)
+		return nil
+	}
+	*p = ServingParam(strings.TrimSpace(string(raw)))
+	return nil
+}
+
+// Int returns the parameter's integer value and whether it parses
+// as one.
+func (p ServingParam) Int() (int, bool) {
+	n, err := strconv.Atoi(string(p))
+	return n, err == nil
 }
 
 // IsOpenAI reports whether the backend speaks the OpenAI dialect.
@@ -279,6 +332,11 @@ func (c *Config) validate() error {
 		case "", "light", "heavy":
 		default:
 			return fmt.Errorf("config: backend %q: tier %q is not \"light\" or \"heavy\"", name, b.Tier)
+		}
+		if b.Serving != nil {
+			if err := validateServing(name, b); err != nil {
+				return err
+			}
 		}
 	}
 	// Engine groups (section 25.7): a group needs at least two
