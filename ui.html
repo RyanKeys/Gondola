@@ -137,6 +137,10 @@
     <span id="setstatus"></span>
   </div>
 
+  <h2>Serving — llama.cpp router parameters</h2>
+  <div class="muted" style="margin-bottom:8px">Each router device's desired serving parameters live in its serving block (edit them in Settings or the raw config, then restart). Applying is explicit, never a side effect of saving: auto-tier devices are written through their agent and respawn changed models; manual-tier devices stage the preset for an operator relaunch. Observed values are read back from each router; drift is flagged here, in /health, and in the activity feed.</div>
+  <div id="serving"><div class="card muted">loading…</div></div>
+
   <details class="card">
     <summary>Advanced — raw config file (escape hatch)</summary>
     <p class="err">Structured settings above are the supported path. This editor writes the config file as text; a save is still validated and the previous file kept as .bak, and changes apply on restart. The admin token is never shown — leave __REDACTED__ in place to keep it, or type a new value to rotate it.</p>
@@ -384,6 +388,74 @@ $('savesettings').onclick = async () => {
   else { $('setstatus').textContent = 'Rejected: ' + (out.error || r.status); $('setstatus').className = 'err'; }
 };
 
+// ---------- serving (section 28) ----------
+function fmtParams(obj) {
+  if (!obj || !Object.keys(obj).length) return '—';
+  return Object.keys(obj).sort().map(k => k + ' ' + obj[k]).join(' · ');
+}
+async function servingAction(path, backend, statusEl) {
+  statusEl.textContent = 'working… (an apply can take a while: changed models drain, respawn, and are verified)';
+  statusEl.className = '';
+  try {
+    const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json', ...headers()}, body: JSON.stringify({backend, load_now: true})});
+    const out = await r.json().catch(() => ({}));
+    if (r.ok) { statusEl.textContent = path.endsWith('revert') ? 'Reverted and applied.' : (out.staged ? 'Staged — relaunch the router with the launch line to apply.' : 'Applied.'); statusEl.className = 'ok'; }
+    else { statusEl.textContent = 'Failed: ' + (out.error || r.status); statusEl.className = 'err'; }
+  } catch (e) { statusEl.textContent = 'Failed: ' + e.message; statusEl.className = 'err'; }
+  loadServing();
+}
+async function loadServing() {
+  const root = $('serving');
+  try {
+    const data = await getJSON('/admin/serving');
+    const names = Object.keys(data.serving || {}).sort();
+    if (!names.length) { root.innerHTML = ''; const c = el('div', 'no serving-managed devices', 'card muted'); root.append(c); return; }
+    root.innerHTML = '';
+    for (const name of names) {
+      const v = data.serving[name];
+      const card = el('div', null, 'card'); card.style.marginTop = '12px';
+      const title = el('h3', 'Device: ' + name);
+      title.append(el('span', 'tier: ' + v.tier, 'badge'));
+      if (v.drift) title.append(el('span', 'DRIFT', 'badge b-unused'));
+      else if (v.staged) title.append(el('span', 'staged — awaiting relaunch', 'badge b-oncall'));
+      else if (v.verified) title.append(el('span', 'verified', 'badge b-default'));
+      else title.append(el('span', 'in sync', 'badge b-default'));
+      card.append(title);
+      if (v.poll_error) card.append(el('div', 'router poll failed: ' + v.poll_error, 'err'));
+      const tbl = document.createElement('table');
+      const thead = document.createElement('thead');
+      const htr = document.createElement('tr');
+      for (const h of ['model', 'desired', 'observed', 'train ctx', 'state']) htr.append(el('th', h));
+      thead.append(htr); tbl.append(thead);
+      const tb = document.createElement('tbody');
+      for (const m of v.models) {
+        const tr = document.createElement('tr');
+        tr.append(el('td', m.model), el('td', fmtParams(m.desired), 'wrap'), el('td', m.loaded ? fmtParams(m.observed) : 'not loaded', 'wrap'),
+          el('td', m.train_ctx ? String(m.train_ctx) : '—'),
+          el('td', m.drift ? ('DRIFT — ' + (m.drift_details || []).join('; ')) : (m.pending_verify ? 'pending verify' : 'ok'), m.drift ? 'err' : 'muted'));
+        tb.append(tr);
+      }
+      tbl.append(tb);
+      const tscroll = el('div', null, 'tscroll'); tscroll.append(tbl); card.append(tscroll);
+      const row = el('div', null, 'row'); row.style.marginTop = '10px';
+      const status = el('span', '');
+      const applyBtn = el('button', v.tier === 'manual' ? 'Stage apply' : 'Apply', 'primary');
+      applyBtn.onclick = () => servingAction('/admin/serving/apply', name, status);
+      const revertBtn = el('button', 'Revert');
+      revertBtn.onclick = () => servingAction('/admin/serving/revert', name, status);
+      row.append(applyBtn, revertBtn);
+      if (v.tier === 'manual' && v.launch_line) {
+        const copyBtn = el('button', 'Copy launch line');
+        copyBtn.onclick = async () => { try { await navigator.clipboard.writeText(v.launch_line); status.textContent = 'Launch line copied.'; status.className = 'ok'; } catch (e) { status.textContent = v.launch_line; } };
+        row.append(copyBtn);
+      }
+      row.append(status);
+      card.append(row);
+      root.append(card);
+    }
+  } catch (e) { root.innerHTML = ''; root.append(el('div', 'token required', 'card muted')); }
+}
+
 // ---------- raw editor (advanced) ----------
 async function loadConfig() {
   try {
@@ -418,9 +490,10 @@ $('restartbtn').onclick = async () => {
 };
 
 function refreshAll() { refreshStatus(); refreshActivity(); }
-refreshAll(); loadSettings(); loadConfig();
+refreshAll(); loadSettings(); loadConfig(); loadServing();
 setInterval(refreshStatus, 5000);
 setInterval(refreshActivity, 3000);
+setInterval(loadServing, 15000);
 </script>
 </body>
 </html>

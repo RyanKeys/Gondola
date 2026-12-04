@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const version = "0.13.1"
+const version = "0.14.0"
 
 // Dispatcher is the running proxy.
 type Dispatcher struct {
@@ -23,6 +23,7 @@ type Dispatcher struct {
 	cfgPath  string                 // config file on disk, for the web UI editor (section 15)
 	inflight *inflightCounter       // routed-but-unfinished requests per backend (section 26)
 	sigCache signalCache            // shadow signal snapshots (section 26)
+	serving  *servingTracker        // llama.cpp router serving state (section 28)
 }
 
 func NewDispatcher(cfg *Config) *Dispatcher {
@@ -34,6 +35,7 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 		activity: newActivityLog(),
 		groups:   buildGroups(cfg),
 		inflight: newInflightCounter(),
+		serving:  newServingTracker(cfg),
 	}
 }
 
@@ -75,6 +77,10 @@ func (d *Dispatcher) Routes() http.Handler {
 	mux.HandleFunc("GET /admin/settings", d.handleSettingsGet)
 	mux.HandleFunc("PUT /admin/settings", d.handleSettingsPut)
 	mux.HandleFunc("POST /admin/restart", d.handleRestart)
+	mux.HandleFunc("GET /admin/serving", d.handleServingGet)
+	mux.HandleFunc("POST /admin/serving/apply", d.handleServingApply)
+	mux.HandleFunc("POST /admin/serving/revert", d.handleServingRevert)
+	mux.HandleFunc("GET /admin/serving/preset", d.handleServingPreset)
 	return mux
 }
 
@@ -85,7 +91,13 @@ func (d *Dispatcher) handleHealth(w http.ResponseWriter, r *http.Request) {
 	for _, name := range d.cfg.BackendNames() {
 		backends[name] = reachable(probe, d.cfg.Backends[name])
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": mode, "backends": backends})
+	out := map[string]any{"ok": true, "mode": mode, "backends": backends}
+	// Serving drift rides along when any backend is
+	// serving-managed (section 28.7).
+	if summary := d.servingSummary(); len(summary) > 0 {
+		out["serving"] = summary
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (d *Dispatcher) handleModeGet(w http.ResponseWriter, r *http.Request) {
@@ -306,6 +318,13 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		}
 	}
 	bcfg := d.cfg.Backends[dec.Backend]
+	if bcfg.Serving != nil {
+		// Serving applies drain on this model (section 28.6):
+		// count the request against the served model, not just
+		// the backend.
+		d.serving.incModel(dec.Backend, dec.ServedModel)
+		defer d.serving.decModel(dec.Backend, dec.ServedModel)
+	}
 	if bcfg.IsOpenAI() && path != "/v1/chat/completions" {
 		// Section 23.2: an openai backend serves chat completions
 		// only. Anything else fails loudly — never a silent
@@ -387,6 +406,16 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		tp := observeThroughput(path, tail.Bytes(), totalMs, firstByteMs)
 		d.activity.complete(entryID, totalMs, tp)
 		d.activity.addResponse(routeEntry, totalMs, tp, chunks)
+		if resp.StatusCode == http.StatusBadRequest && bcfg.Serving != nil {
+			// A llama.cpp context-overflow 400 carries the
+			// serving context size in its body: the passive
+			// drift signal of section 28.7. Recording happens
+			// here, after delivery, so it can never delay or
+			// alter the response.
+			if n, ok := parseExceedCtx(tail.Bytes()); ok {
+				d.recordServingCtx(dec.Backend, dec.ServedModel, n)
+			}
+		}
 	}
 	for k, vs := range resp.Header {
 		lk := strings.ToLower(k)

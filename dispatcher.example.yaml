@@ -31,6 +31,24 @@ backends:
   #   url: http://192.168.1.30:11434
   #   default_model: qwen3:8b
 
+# Serving parameters (section 28): a llama.cpp router backend
+# may declare the per-model spawn parameters gondola desires.
+# Gondola renders them into the router's presets file, applies
+# them explicitly from the console or POST /admin/serving/apply
+# (never on a settings save), and flags drift when a loaded
+# instance's spawn arguments disagree. Tier "auto" writes the
+# preset through the backend's section 25 agent channel
+# (agent_url/agent_token, shown on primary); tier "manual"
+# stages it for an operator relaunch with --models-preset.
+#   primary (add agent_url/agent_token from section 25, then):
+#     serving:
+#       tier: auto
+#       preset_path: /home/ryan/llama-models/presets.ini
+#       expected_min_ctx: 32768
+#       models:
+#         qwen3-8b:        { ctx-size: 65536, cache-type-k: q4_0, cache-type-v: q4_0, n-gpu-layers: 99 }
+#         qwen3-coder-30b: { ctx-size: 32768, cache-type-k: q4_0, cache-type-v: q4_0, n-cpu-moe: 32 }
+
 roles:
   # A role may name a default plus per-backend overrides, for
   # fleets where the best model for the job differs by machine. The
