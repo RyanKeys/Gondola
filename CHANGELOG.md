@@ -4,6 +4,19 @@ All notable changes to gondola are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions match the
 `version` constant in the code and the GitHub release tags.
 
+## [Unreleased]
+
+### Changed
+
+- **Documentation — llama.cpp is the documented stack**: README,
+  TUTORIAL, and `dispatcher.example.yaml` now present llama.cpp
+  backends (router mode, `dialect: openai`) as the setup path,
+  with fleet-convention model names (`qwen3-8b`, `qwen3-14b`,
+  `qwen3-coder-30b`, `qwen3-4b-instruct`) in every example. The
+  `ollama` dialect remains fully supported in code (section 23)
+  and is documented as a mix-in alternative, no longer the
+  presented default. Docs only — no code or behaviour change.
+
 ## [0.13.1] — 2026-12-02
 
 ### Fixed
@@ -160,3 +173,4 @@ All notable changes to gondola are recorded here. The format follows
 Releases up to 0.4.3 — including the first prebuilt Linux amd64/arm64
 binaries — are on the
 [releases page](https://github.com/RyanKeys/Gondola/releases).
+

@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
 </p>
 
-A mode-aware routing proxy for **multiple Ollama machines**, written in
+A mode-aware routing proxy for **multiple llama.cpp machines**, written in
 Go as a single static binary. Point your agent or app at one endpoint;
 the dispatcher decides, per request, which PC/GPU serves it — waking that
 machine over Wake-on-LAN when the active mode allows it.
@@ -25,7 +25,7 @@ machine over Wake-on-LAN when the active mode allows it.
 If you run more than one machine with a GPU — a home AI lab, an always-on
 local LLM server next to a gaming PC, an AI agent that should use the
 strong hardware only when it matters — gondola is the router in front of
-all of it: an Ollama load balancer with a policy layer, so one endpoint
+all of it: an LLM load balancer with a policy layer, so one endpoint
 drives every machine you own.
 
 A **mode** is a named assignment of machines to jobs: `home` might keep
@@ -42,9 +42,9 @@ Modes are configuration, not code — define your own in `dispatcher.yaml`.
 - **Wake-ahead** — switching modes wakes the machines the new mode uses, before the first request arrives
 - **Live throughput** — tokens/sec per request in the console, from the backends' own counters
 - **Input preview** — the console shows what each request asked for, so a routing decision can be matched to its input
-- **Discovery** — `gondola discover` scans your LAN and writes a starter config
+- **Discovery** — `gondola discover` scans your LAN for Ollama servers and writes a starter config
 - **A web console** — modes, live activity, and structured settings at `/ui`
-- **One static binary** — no runtime dependencies; Ollama- and OpenAI-compatible endpoints
+- **One static binary** — no runtime dependencies; OpenAI-compatible endpoints for clients and backends (an `ollama` backend dialect is also supported)
 
 New here? Start with the [quickstart tutorial](TUTORIAL.md) — wiring
 Hermes Agent (or any OpenAI-compatible client) to gondola, including
@@ -53,7 +53,7 @@ lives in [prototype-python/](prototype-python/).
 
 ## Why gondola
 
-Two problems show up as soon as a second machine runs Ollama.
+Two problems show up as soon as a second machine runs llama.cpp.
 
 The first is policy. Which machine *should* answer depends on where
 you are and what you are doing: the always-on server is fine until you
@@ -70,11 +70,11 @@ downstream of it unreliable. Gondola's rule is pass-through: a named
 model is requested exactly, or the backend's own error comes back.
 The rewrites that do exist are deliberate, documented, and logged.
 
-|  | **gondola** | **LiteLLM** | **Ollama alone** |
+|  | **gondola** | **LiteLLM** | **llama.cpp alone** |
 |---|---|---|---|
 | Built for | a handful of your own machines on a LAN | many models and providers, mostly cloud | a single machine |
 | You route by | modes and roles — "at home the server takes it; the big GPU only for heavy work" | model names, API keys, budgets, fallbacks | whichever model you name |
-| A missing model | the backend's 404, returned as-is | a configured fallback serves instead | Ollama's 404 |
+| A missing model | the backend's error, returned as-is | a configured fallback serves instead | the server's error |
 | Wakes a sleeping machine | yes, when the mode allows | no | no |
 | You run | one static binary and a YAML file | a Python service | nothing extra |
 
@@ -98,7 +98,7 @@ the token itself is never shown in the editor.
 
 Gondola never silently substitutes models. Name a model and that exact
 model is requested from the serving backend; if the backend doesn't
-have it, you get its 404 — not a different model. The only rewrites are
+have it, you get its error — not a different model. The only rewrites are
 the deliberate ones: role names, bare backend aliases, model-less
 requests, and pin modes. Each one is recorded in the activity log.
 
@@ -122,18 +122,44 @@ go build -o gondola .
 
 ## Quick start
 
+First, run a llama.cpp router on each machine. Router mode serves
+every GGUF in a models directory and loads models on demand:
+
 ```bash
-./gondola discover        # scan the LAN, write a starter dispatcher.yaml
+llama serve --models-dir ~/models --host 0.0.0.0 --port 8080
 ```
 
-or by hand:
+(`llama-server` accepts the same flags. `--models-preset` points at
+an INI file with per-model settings and names; `--models-max` caps
+how many models stay resident at once.) The router lists each model
+under its preset name or file name — those are the names your
+gondola config uses.
+
+Then write the config by hand:
 
 ```bash
 cp dispatcher.example.yaml dispatcher.yaml   # your machines, models, modes
 ./gondola serve --config dispatcher.yaml
 ```
 
-Then point any Ollama or OpenAI-compatible client at
+Each backend is one machine's router, declared with
+`dialect: openai`:
+
+```yaml
+backends:
+  always-on:
+    url: http://192.168.1.60:8080   # llama.cpp router
+    dialect: openai
+    default_model: qwen3-8b
+```
+
+If some of your machines run Ollama instead, `./gondola discover`
+scans the LAN for Ollama servers and drafts a starter config from
+what it finds — Ollama backends are supported too (see
+`dispatcher.example.yaml`), they are just not the path this
+documentation leads with.
+
+Then point any OpenAI-compatible client at
 `http://localhost:11435` and switch modes with the same binary:
 
 ```bash
@@ -147,12 +173,18 @@ Or over HTTP: `GET|POST /mode`, `GET /modes`, `GET /health`.
 
 ## Endpoints
 
+OpenAI-compatible: `POST /v1/chat/completions`,
+`POST /v1/embeddings`, `GET /v1/models` (both backends' defaults,
+backend aliases, and all role names, synthesised from the config).
+Streaming passes through as-is. Backends declared `dialect: openai`
+(the llama.cpp path) serve chat completions; other paths to them
+fail loudly rather than being silently mistranslated.
+
 Ollama-native: `POST /api/chat`, `POST /api/generate`, `POST /api/embed`,
 `POST /api/embeddings`, `POST /api/show`,
-`GET /api/ps`, `GET /api/tags` (merged from all reachable backends,
-without waking any), `GET /api/version`. OpenAI-compatible:
-`POST /v1/chat/completions`, `POST /v1/embeddings`, `GET /v1/models` (both backends' defaults,
-backend aliases, and all role names). Streaming passes through as-is.
+`GET /api/ps`, `GET /api/tags` (merged from all reachable
+Ollama backends, without waking any), `GET /api/version` — proxied
+when the serving backend uses the `ollama` dialect.
 
 Roles let clients ask for a job instead of a model — `brain`, `heavy`,
 `coder`, `utility` by default — and the mode decides which machine
@@ -181,7 +213,7 @@ go test ./...
 ```
 
 The routing core is pure, so the full routing matrix — including the
-pass-through guarantee — is covered without any Ollama backend running.
+pass-through guarantee — is covered without any backend running.
 
 ## License
 

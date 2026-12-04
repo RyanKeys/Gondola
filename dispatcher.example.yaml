@@ -1,37 +1,47 @@
 # gondola example configuration (SPEC.md section 4).
 # Two backends: an always-on primary and a wakeable secondary.
+# Both are llama.cpp routers (OpenAI dialect, section 23) — each
+# machine runs e.g.:
+#   llama serve --models-dir ~/models --host 0.0.0.0 --port 8080
+# and serves every GGUF in its models directory under its preset
+# name or file name; those names are the model names used below.
 
 backends:
   primary:
-    url: http://192.168.1.10:11434
-    default_model: qwen3.5:9b
-    model_prefixes: [qwen2.5-coder]
+    url: http://192.168.1.10:8080
+    dialect: openai
+    default_model: qwen3-8b
+    model_prefixes: [qwen3-8b, qwen3-4b-instruct, qwen3-coder]
+    vram_gb: 8
+    tier: light
   secondary:
-    url: http://192.168.1.20:11434
+    url: http://192.168.1.20:8080
+    dialect: openai
     mac: "AA:BB:CC:DD:EE:FF"
     wol_broadcasts: [192.168.1.255, 255.255.255.255]
-    default_model: qwen3:14b
-    model_prefixes: [qwen3:14b]
-  # An OpenAI-dialect backend (section 23), e.g. a PolyStrata
-  # server: chat completions only, probed via /health.
-  # strata:
-  #   url: http://192.168.1.10:8081
-  #   dialect: openai
-  #   api_key: ""          # gondola's Bearer credential to it
-  #   max_context: 65536   # informational; the server's own limit
-  #   default_model: qwen3.6-35b-a3b-ud-q3_k_m
+    default_model: qwen3-14b
+    model_prefixes: [qwen3-14b, qwen3-coder]
+    vram_gb: 12
+    tier: heavy
+  # An Ollama backend (section 23) can be mixed into the same
+  # fleet: omit the dialect (ollama is the default when absent)
+  # and point at Ollama's port. Ollama model names keep their
+  # colon tags on that backend.
+  # legacy:
+  #   url: http://192.168.1.30:11434
+  #   default_model: qwen3:8b
 
 roles:
-  brain: qwen3.5:9b
-  # A role may instead name a default plus per-backend overrides, for
+  # A role may name a default plus per-backend overrides, for
   # fleets where the best model for the job differs by machine. The
   # override for the serving backend wins; otherwise the default serves.
-  heavy:
-    default: qwen3.6:35b-a3b
+  brain:
+    default: qwen3-8b
     overrides:
-      secondary: ornith:35b
-  coder: qwen3-coder:30b
-  utility: qwen3.5:4b
+      secondary: qwen3-14b
+  heavy: qwen3-coder-30b
+  coder: qwen3-coder-30b
+  utility: qwen3-4b-instruct
 
 default_mode: home
 modes:
