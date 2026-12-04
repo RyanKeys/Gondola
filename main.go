@@ -77,6 +77,7 @@ func runServe(args []string) error {
 	mode, _ := d.modes.Current()
 	d.logf("gondola %s listening on %s (mode=%s, backends=%s)",
 		version, cfg.Server.Listen, mode, strings.Join(cfg.BackendNames(), ","))
+	go d.warmLoop()
 	srv := &http.Server{Addr: cfg.Server.Listen, Handler: d.Routes()}
 	return srv.ListenAndServe()
 }

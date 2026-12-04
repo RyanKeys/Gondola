@@ -14,6 +14,11 @@ backends:
     model_prefixes: [qwen3-8b, qwen3-4b-instruct, qwen3-coder]
     vram_gb: 8
     tier: light
+    # Warm residency (section 24): gondola keeps these models
+    # loaded on the backend so requests skip the cold load.
+    # Router backends only; warming follows the current mode
+    # and never wakes a sleeping machine.
+    warm: [qwen3-8b]
   secondary:
     url: http://192.168.1.20:8080
     dialect: openai
@@ -23,6 +28,7 @@ backends:
     model_prefixes: [qwen3-14b, qwen3-coder]
     vram_gb: 12
     tier: heavy
+    warm: [qwen3-14b]
   # An Ollama backend (section 23) can be mixed into the same
   # fleet: omit the dialect (ollama is the default when absent)
   # and point at Ollama's port. Ollama model names keep their

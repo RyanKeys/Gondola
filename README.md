@@ -40,6 +40,7 @@ Modes are configuration, not code — define your own in `dispatcher.yaml`.
 - **Pass-through, always** — an explicitly named model is never silently substituted (see below)
 - **Wake-on-LAN** — asleep machines are woken when the mode sends them work
 - **Wake-ahead** — switching modes wakes the machines the new mode uses, before the first request arrives
+- **Warm residency** — a backend's `warm` list keeps its key models loaded on its llama.cpp router, so requests skip the cold load; follows the mode, never wakes a machine
 - **Live throughput** — tokens/sec per request in the console, from the backends' own counters
 - **Input preview** — the console shows what each request asked for, so a routing decision can be matched to its input
 - **Discovery** — `gondola discover` scans your LAN for Ollama servers and writes a starter config
