@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const version = "0.13.1"
+const version = "0.15.0"
 
 // Dispatcher is the running proxy.
 type Dispatcher struct {
@@ -23,6 +23,7 @@ type Dispatcher struct {
 	cfgPath  string                 // config file on disk, for the web UI editor (section 15)
 	inflight *inflightCounter       // routed-but-unfinished requests per backend (section 26)
 	sigCache signalCache            // shadow signal snapshots (section 26)
+	warm     *warmer                // warm residency loop state (section 24)
 }
 
 func NewDispatcher(cfg *Config) *Dispatcher {
@@ -34,6 +35,7 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 		activity: newActivityLog(),
 		groups:   buildGroups(cfg),
 		inflight: newInflightCounter(),
+		warm:     newWarmer(cfg),
 	}
 }
 
@@ -295,6 +297,10 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	}
 	d.inflight.inc(dec.Backend)
 	defer d.inflight.dec(dec.Backend)
+	// Warm residency's traffic guard (section 24.7) watches real
+	// routed work per backend; the completion note in finish()
+	// below refreshes the mark when the work actually ends.
+	d.warm.noteTraffic(dec.Backend, dec.ServedModel, time.Now())
 	if dec.Rewritten {
 		d.logf("REWRITE model=%s -> %s (backend=%s mode=%s)", model, dec.ServedModel, dec.Backend, modeName)
 		var body map[string]any
@@ -387,6 +393,7 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		tp := observeThroughput(path, tail.Bytes(), totalMs, firstByteMs)
 		d.activity.complete(entryID, totalMs, tp)
 		d.activity.addResponse(routeEntry, totalMs, tp, chunks)
+		d.warm.noteTraffic(routeEntry.Backend, routeEntry.Served, time.Now())
 	}
 	for k, vs := range resp.Header {
 		lk := strings.ToLower(k)

@@ -43,6 +43,11 @@ type BackendCfg struct {
 	// means the neutral prior.
 	VRAMGB int    `yaml:"vram_gb" json:"vram_gb,omitempty"`
 	Tier   string `yaml:"tier" json:"tier,omitempty"`
+	// Warm lists the exact model names gondola keeps loaded on
+	// this backend (section 24). Router (openai-dialect)
+	// backends only; absent or empty disables the feature for
+	// the backend.
+	Warm []string `yaml:"warm" json:"warm,omitempty"`
 }
 
 // IsOpenAI reports whether the backend speaks the OpenAI dialect.
@@ -279,6 +284,23 @@ func (c *Config) validate() error {
 		case "", "light", "heavy":
 		default:
 			return fmt.Errorf("config: backend %q: tier %q is not \"light\" or \"heavy\"", name, b.Tier)
+		}
+		// Warm residency (section 24.2): exact model names, no
+		// duplicates, and only on a router (openai-dialect)
+		// backend — on any other backend the list would be a
+		// silent no-op, which config validation exists to prevent.
+		seenWarm := map[string]bool{}
+		for _, m := range b.Warm {
+			if m == "" {
+				return fmt.Errorf("config: backend %q: warm entry must not be empty", name)
+			}
+			if seenWarm[m] {
+				return fmt.Errorf("config: backend %q: warm lists model %q twice", name, m)
+			}
+			seenWarm[m] = true
+		}
+		if len(b.Warm) > 0 && !b.IsOpenAI() {
+			return fmt.Errorf("config: backend %q: warm residency requires a llama.cpp router backend (dialect \"openai\"); other backends manage their own residency", name)
 		}
 	}
 	// Engine groups (section 25.7): a group needs at least two

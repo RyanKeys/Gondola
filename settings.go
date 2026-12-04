@@ -362,6 +362,7 @@ func (d *Dispatcher) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
 		"unused":          unused,
 		"mode_info":       infos,
 		"groups":          d.groupsView(),
+		"warm":            d.warmView(),
 		"restart_pending": configFingerprint(saved) != configFingerprint(d.cfg),
 		"restart_note":    "Settings edit the saved config; the running dispatcher applies them on restart.",
 	})
