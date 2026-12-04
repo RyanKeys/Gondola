@@ -10,23 +10,42 @@ as the main example, then covers any other OpenAI-compatible client.
 
 ## Prerequisites
 
+- A llama.cpp router running on each GPU machine. Router mode
+  serves every GGUF in a models directory and loads models on
+  demand:
+
+  ```bash
+  llama serve --models-dir ~/models --host 0.0.0.0 --port 8080
+  ```
+
+  (`llama-server` accepts the same flags; `--models-preset` points
+  at an INI file with per-model settings and names, `--models-max`
+  caps how many models stay resident.) The router serves each model
+  under its preset name or file name — those are the model names
+  the gondola config below uses.
+
 - Gondola running (see the README) with a config that defines your
   backends, roles, and modes. A minimal shape:
 
 ```yaml
 backends:
   big-box:
-    url: http://192.168.1.50:11434   # Ollama
-    default_model: qwen3:14b
+    url: http://192.168.1.50:8080   # llama.cpp router
+    dialect: openai
+    default_model: qwen3-14b
   always-on:
-    url: http://192.168.1.60:11434
-    default_model: qwen3.5:9b
+    url: http://192.168.1.60:8080   # llama.cpp router
+    dialect: openai
+    default_model: qwen3-8b
 
 roles:
-  brain: qwen3.5:9b        # everyday work
-  heavy: qwen3:32b         # hard reasoning
-  coder: qwen3-coder:30b   # code
-  utility: qwen3.5:4b      # cheap and quick
+  brain:                      # everyday work
+    default: qwen3-8b
+    overrides:
+      big-box: qwen3-14b
+  heavy: qwen3-coder-30b      # hard reasoning
+  coder: qwen3-coder-30b      # code
+  utility: qwen3-4b-instruct  # cheap and quick
 
 default_mode: home
 modes:
@@ -189,5 +208,9 @@ meant to be a human decision; the token is what keeps them that way.
 - **Sleeping backends wake on work** when the mode allows waking and
   the backend has a MAC configured; the first request just takes
   longer.
-- **Embeddings route too:** `POST /v1/embeddings` resolves models
-  and roles exactly like chat.
+- **Chat is the OpenAI-dialect path:** a backend declared
+  `dialect: openai` (a llama.cpp router) serves
+  `/v1/chat/completions` through gondola; other paths to it fail
+  loudly instead of being silently mistranslated. Embeddings and
+  the Ollama-native paths route as before when the serving backend
+  uses the `ollama` dialect.
