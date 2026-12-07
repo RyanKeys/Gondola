@@ -17,6 +17,30 @@ All notable changes to gondola are recorded here. The format follows
   and is documented as a mix-in alternative, no longer the
   presented default. Docs only — no code or behaviour change.
 
+## [0.13.2] — 2026-12-06
+
+### Fixed
+
+- **§26.11a measured output priors**: the auto scorer no longer
+  takes a request's `max_tokens` / `num_predict` cap as the
+  expected output (a ~34,000-token cap scored as a ~21-minute
+  generation, and the queue term multiplied the fantasy). The
+  expected output per backend+model now comes from the activity
+  ring: the p90 of `eval_count` over the last 50 completed
+  responses, trusted once 5 samples exist; the request cap is
+  only a ceiling, and the previous cap/512-token fallbacks stand
+  when no prior is trusted. New policy fields
+  `output_prior_samples` and `output_prior_min_samples`
+  (defaults 50/5).
+- **§26.11b openai residency credit**: openai-dialect backends
+  (the llama.cpp routers) have no `/api/ps`, so both fleet
+  backends paid the 30 s cold-load penalty on every auto
+  decision even with the model hot. A backend that is up and
+  whose most recent completed response served its configured
+  default model within `residency_credit_minutes` (new field,
+  default 60) is now credited resident and scores `ColdSec` 0.
+  The grouped-backend and ollama residency paths are unchanged.
+
 ## [0.13.1] — 2026-12-02
 
 ### Fixed
@@ -173,4 +197,3 @@ All notable changes to gondola are recorded here. The format follows
 Releases up to 0.4.3 — including the first prebuilt Linux amd64/arm64
 binaries — are on the
 [releases page](https://github.com/RyanKeys/Gondola/releases).
-

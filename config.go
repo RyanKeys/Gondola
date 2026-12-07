@@ -123,6 +123,18 @@ type AutoCfg struct {
 	ColdLoadPenaltySec  float64  `yaml:"cold_load_penalty_sec" json:"cold_load_penalty_sec,omitempty"`
 	SwapPenaltySec      float64  `yaml:"swap_penalty_sec" json:"swap_penalty_sec,omitempty"`
 	ClassifyShortTokens int      `yaml:"classify_short_tokens" json:"classify_short_tokens,omitempty"`
+	// OutputPriorSamples is the window (in completed responses) of
+	// the measured output prior (section 26.11a), and
+	// OutputPriorMinSamples the number of samples after which that
+	// prior is trusted; zero on either means the documented default.
+	OutputPriorSamples    int `yaml:"output_prior_samples" json:"output_prior_samples,omitempty"`
+	OutputPriorMinSamples int `yaml:"output_prior_min_samples" json:"output_prior_min_samples,omitempty"`
+	// ResidencyCreditMinutes is the recency window (in minutes) of
+	// the residency credit (section 26.11b): an openai-dialect
+	// backend whose most recent completed response in the activity
+	// ring served its configured default model within this window is
+	// credited with residency; zero means the documented default.
+	ResidencyCreditMinutes int `yaml:"residency_credit_minutes" json:"residency_credit_minutes,omitempty"`
 }
 
 // Auto-policy defaults (section 26.4), applied by validation when a
@@ -133,6 +145,17 @@ const (
 	defaultColdLoadPenaltySec  = 30.0
 	defaultSwapPenaltySec      = 45.0
 	defaultClassifyShortTokens = 120
+
+	// Measured output prior (section 26.11a): the window of
+	// completed responses the prior is computed over, and the
+	// sample count after which it is trusted.
+	defaultOutputPriorSamples    = 50
+	defaultOutputPriorMinSamples = 5
+
+	// Residency credit (section 26.11b): how recent the activity
+	// ring's last completed response must be, in minutes, for an
+	// openai-dialect backend to be credited with residency.
+	defaultResidencyCreditMinutes = 60
 )
 
 // withDefaults returns the policy with every zero field replaced by
@@ -155,6 +178,15 @@ func (a AutoCfg) withDefaults() AutoCfg {
 	}
 	if a.ClassifyShortTokens == 0 {
 		a.ClassifyShortTokens = defaultClassifyShortTokens
+	}
+	if a.OutputPriorSamples == 0 {
+		a.OutputPriorSamples = defaultOutputPriorSamples
+	}
+	if a.OutputPriorMinSamples == 0 {
+		a.OutputPriorMinSamples = defaultOutputPriorMinSamples
+	}
+	if a.ResidencyCreditMinutes == 0 {
+		a.ResidencyCreditMinutes = defaultResidencyCreditMinutes
 	}
 	return a
 }
@@ -363,6 +395,15 @@ func (c *Config) validate() error {
 				}
 				if a.ClassifyShortTokens < 0 {
 					return fmt.Errorf("config: mode %q: auto classify_short_tokens must not be negative", name)
+				}
+				if a.OutputPriorSamples < 0 || a.OutputPriorMinSamples < 0 {
+					return fmt.Errorf("config: mode %q: auto output prior sample counts must not be negative", name)
+				}
+				if a.OutputPriorMinSamples > a.OutputPriorSamples {
+					return fmt.Errorf("config: mode %q: auto output_prior_min_samples %d exceeds output_prior_samples %d", name, a.OutputPriorMinSamples, a.OutputPriorSamples)
+				}
+				if a.ResidencyCreditMinutes < 0 {
+					return fmt.Errorf("config: mode %q: auto residency_credit_minutes must not be negative", name)
 				}
 			}
 		default:

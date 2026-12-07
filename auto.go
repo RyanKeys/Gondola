@@ -37,7 +37,8 @@ type autoRequest struct {
 	ActualServed    string // the model Resolve actually served
 	HeaderPin       bool   // an X-Backend header pinned the route
 	EstInputTokens  int
-	EstOutputTokens int
+	EstOutputTokens int            // the request's explicit output cap, 0 when absent (section 26.11a: a ceiling, never the estimate)
+	OutputPrior     map[string]int // measured output prior (section 26.11a) per backend+model, keyed by priorKey; a missing entry is no trusted history
 }
 
 // backendSignals is the observable state of one backend at scoring
@@ -150,10 +151,11 @@ func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]ba
 		dec.TopFactor = "explicit X-Backend pin — the policy does not second-guess a pin"
 		return dec
 	}
-	estOut := req.EstOutputTokens
-	if estOut <= 0 {
-		estOut = defaultEstOutputTokens
-	}
+	// Section 26.11a: the request's explicit cap is only a ceiling;
+	// the expected output per candidate comes from the measured
+	// prior (estOutputTokens), falling back to the cap or the
+	// 512-token default when no prior is trusted for the pair.
+	estOutCap := req.EstOutputTokens
 
 	// For an explicit model, candidacy needs observable evidence the
 	// backend can serve it. When no backend has any, shadow keeps
@@ -261,7 +263,8 @@ func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]ba
 			tps = measured
 		}
 		cand.TPS = tps
-		cand.GenSec = float64(estOut) / tps
+		candOut := estOutputTokens(estOutCap, req.OutputPrior[priorKey(name, cand.Model)])
+		cand.GenSec = float64(candOut) / tps
 		cand.QueueSec = float64(s.InFlight+groupPeers) * cand.GenSec
 		switch {
 		case cand.Resident:
@@ -431,7 +434,7 @@ func formatAuto(modeName string, req autoRequest, dec autoDecision, final Decisi
 // waking: when it is off, the policy's wake list is emptied before
 // scoring, so a down backend is simply not a candidate (the policy
 // may only narrow the mode's wake permission, never widen it).
-func (c *Config) liveAutoDecision(mode ModeCfg, model, role string, estOut int, sig map[string]backendSignals) autoDecision {
+func (c *Config) liveAutoDecision(mode ModeCfg, model, role string, estOut int, priors map[string]int, sig map[string]backendSignals) autoDecision {
 	policy, _ := mode.autoPolicy()
 	if !mode.Wake {
 		policy.WakeForRoles = nil
@@ -450,6 +453,7 @@ func (c *Config) liveAutoDecision(mode ModeCfg, model, role string, estOut int, 
 		Requested: model, Role: role,
 		ActualBackend: incumbent, ActualServed: served,
 		EstOutputTokens: estOut,
+		OutputPrior:     priors,
 	}
 	return c.evaluateAuto(policy, req, sig)
 }
@@ -472,15 +476,42 @@ func decisionFromAuto(dec autoDecision, fallback Decision, requested string) (De
 
 const defaultEstOutputTokens = 512
 
-// estimateRequestTokens estimates a request's input size and its
-// requested output size from the raw body. Input is the message /
-// prompt text at ~4 bytes per token. Output is the explicit
-// num_predict / max_tokens when present, else the default estimate.
-// Estimates only — they feed scoring, never routing.
-func estimateRequestTokens(raw []byte) (input, output int) {
-	output = defaultEstOutputTokens
+// estOutputTokens combines a request's explicit output cap with the
+// measured output prior for the backend+model that would serve it
+// (section 26.11a). With a trusted prior the cap is only a ceiling:
+// estOut = min(cap, prior). With no cap the prior is the estimate.
+// With no trusted history the existing behaviour stands: the cap
+// when present, else the 512-token fallback.
+func estOutputTokens(outCap, prior int) int {
+	switch {
+	case prior > 0 && outCap > 0:
+		return min(prior, outCap)
+	case prior > 0:
+		return prior
+	case outCap > 0:
+		return outCap
+	default:
+		return defaultEstOutputTokens
+	}
+}
+
+// priorKey is the activity-ring key of one backend+model pair's
+// measured output prior.
+func priorKey(backend, model string) string {
+	return backend + "\x00" + model
+}
+
+// estimateRequestTokens estimates a request's input size and reads
+// its requested output cap from the raw body. Input is the message /
+// prompt text at ~4 bytes per token. The second return is the
+// explicit num_predict / max_tokens / max_completion_tokens cap when
+// present, else 0: since section 26.11a the cap is only a ceiling —
+// the expected output itself comes from the measured prior
+// (estOutputTokens). Estimates only — they feed scoring, never
+// routing.
+func estimateRequestTokens(raw []byte) (input, outCap int) {
 	if len(raw) == 0 {
-		return 0, output
+		return 0, 0
 	}
 	var body struct {
 		Messages []struct {
@@ -494,7 +525,7 @@ func estimateRequestTokens(raw []byte) (input, output int) {
 		MaxCompletionToks int `json:"max_completion_tokens"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return len(raw) / 4, output
+		return len(raw) / 4, 0
 	}
 	textBytes := 0
 	for _, m := range body.Messages {
@@ -513,13 +544,49 @@ func estimateRequestTokens(raw []byte) (input, output int) {
 	input = textBytes / 4
 	switch {
 	case body.Options.NumPredict > 0:
-		output = body.Options.NumPredict
+		outCap = body.Options.NumPredict
 	case body.MaxTokens > 0:
-		output = body.MaxTokens
+		outCap = body.MaxTokens
 	case body.MaxCompletionToks > 0:
-		output = body.MaxCompletionToks
+		outCap = body.MaxCompletionToks
 	}
-	return input, output
+	return input, outCap
+}
+
+// outputPriors computes the measured output prior (section 26.11a)
+// from activity-ring entries, newest first: per backend+model, the
+// eval_count of completed responses only (eval_count > 0 — errored
+// or cancelled responses carry none and never enter the prior),
+// windowed to the last `samples` such responses, trusted only once
+// there are at least `minSamples` of them. The prior is the window's
+// p90 (nearest rank); untrusted pairs are absent from the result.
+func outputPriors(entries []activityEntry, samples, minSamples int) map[string]int {
+	if samples <= 0 {
+		samples = defaultOutputPriorSamples
+	}
+	if minSamples <= 0 {
+		minSamples = defaultOutputPriorMinSamples
+	}
+	windows := map[string][]int{}
+	for _, e := range entries {
+		if e.Kind != "response" || e.EvalCount <= 0 {
+			continue
+		}
+		k := priorKey(e.Backend, e.Served)
+		if w := windows[k]; len(w) < samples {
+			windows[k] = append(w, e.EvalCount)
+		}
+	}
+	out := map[string]int{}
+	for k, w := range windows {
+		if len(w) < minSamples {
+			continue
+		}
+		sort.Ints(w)
+		// Nearest-rank p90: the ceil(0.9*n)-th smallest value.
+		out[k] = w[(len(w)*9+9)/10-1]
+	}
+	return out
 }
 
 // --- runtime wiring: in-flight counts and signal snapshots ---
@@ -624,6 +691,68 @@ func (d *Dispatcher) snapshotSignals() map[string]backendSignals {
 	return out
 }
 
+// outputPriors returns the measured output prior (section 26.11a)
+// for every backend+model pair with trusted history, computed from
+// the activity ring under the policy's window and trust threshold.
+func (d *Dispatcher) outputPriors(policy AutoCfg) map[string]int {
+	return outputPriors(d.activity.recent(activityCapacity), policy.OutputPriorSamples, policy.OutputPriorMinSamples)
+}
+
+// residencyCredit reports the openai-dialect backends credited with
+// residency (section 26.11b), keyed by backend name: the backend's
+// most recent completed response entry in the ring served its
+// configured default model within bound. Entries arrive newest
+// first, so the first response entry seen for a backend is its most
+// recent one; anything else — an older default-model response, a
+// different model, no entry — earns no credit.
+func residencyCredit(entries []activityEntry, cfg *Config, bound time.Duration) map[string]bool {
+	decided := map[string]bool{}
+	credit := map[string]bool{}
+	now := time.Now()
+	for _, e := range entries {
+		if e.Kind != "response" || decided[e.Backend] {
+			continue
+		}
+		decided[e.Backend] = true
+		b, ok := cfg.Backends[e.Backend]
+		if !ok || !b.IsOpenAI() || b.DefaultModel == "" {
+			continue
+		}
+		if e.Served == b.DefaultModel && now.Sub(e.Time) <= bound {
+			credit[e.Backend] = true
+		}
+	}
+	return credit
+}
+
+// withResidencyCredit applies the section 26.11b residency credit to
+// a signal snapshot: an openai-dialect backend that is up, and whose
+// most recent completed response in the activity ring served its
+// configured default model within the policy's window, is credited
+// with that model resident — the cold-load penalty does not apply to
+// it. The snapshot itself is never mutated; credited backends are
+// copied.
+func (d *Dispatcher) withResidencyCredit(sigs map[string]backendSignals, policy AutoCfg) map[string]backendSignals {
+	credit := residencyCredit(d.activity.recent(activityCapacity), d.cfg, time.Duration(policy.ResidencyCreditMinutes)*time.Minute)
+	if len(credit) == 0 {
+		return sigs
+	}
+	out := make(map[string]backendSignals, len(sigs))
+	for name, s := range sigs {
+		if s.Up && credit[name] {
+			model := d.cfg.Backends[name].DefaultModel
+			res := make(map[string]int64, len(s.Resident)+1)
+			for k, v := range s.Resident {
+				res[k] = v
+			}
+			res[model] = 0
+			s.Resident = res
+		}
+		out[name] = s
+	}
+	return out
+}
+
 // fetchResident reads a backend's /api/ps: the models it currently
 // holds, with their VRAM footprints.
 func fetchResident(client *http.Client, b BackendCfg) map[string]int64 {
@@ -661,8 +790,9 @@ func (d *Dispatcher) shadowLog(entryID uint64, modeName string, req autoRequest)
 	if !ok {
 		return
 	}
+	req.OutputPrior = d.outputPriors(policy)
 	go func() {
-		dec := d.cfg.evaluateAuto(policy, req, d.snapshotSignals())
+		dec := d.cfg.evaluateAuto(policy, req, d.withResidencyCredit(d.snapshotSignals(), policy))
 		line, activity := formatShadow(modeName, req, dec)
 		d.logf("%s", line)
 		if entryID != 0 {

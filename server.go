@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const version = "0.13.1"
+const version = "0.13.2"
 
 // Dispatcher is the running proxy.
 type Dispatcher struct {
@@ -238,7 +238,7 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	inTok, outTok := estimateRequestTokens(raw)
+	inTok, outCap := estimateRequestTokens(raw)
 	shadowRole := ""
 	if _, isRole := d.cfg.Roles[routeModel]; isRole {
 		shadowRole = routeModel
@@ -257,11 +257,17 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	liveAuto := false
 	if _, isAuto := mode.autoPolicy(); isAuto && r.Header.Get("X-Backend") == "" {
 		liveAuto = true
+		policy, _ := mode.autoPolicy()
+		// Section 26.11a: the request's cap is only a ceiling; the
+		// expected output per candidate comes from the measured
+		// output prior in the activity ring.
+		priors := d.outputPriors(policy)
 		liveReq := autoRequest{
 			Requested: routeModel, Role: shadowRole,
-			EstInputTokens: inTok, EstOutputTokens: outTok,
+			EstInputTokens: inTok, EstOutputTokens: outCap,
+			OutputPrior: priors,
 		}
-		liveDec := d.cfg.liveAutoDecision(mode, routeModel, shadowRole, outTok, d.snapshotSignals())
+		liveDec := d.cfg.liveAutoDecision(mode, routeModel, shadowRole, outCap, priors, d.withResidencyCredit(d.snapshotSignals(), policy))
 		steeredDec, steered := decisionFromAuto(liveDec, dec, routeModel)
 		autoLine, autoActivity = formatAuto(modeName, liveReq, liveDec, steeredDec, steered)
 		dec = steeredDec
@@ -270,7 +276,7 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		Requested: model, Role: shadowRole,
 		ActualBackend: dec.Backend, ActualServed: dec.ServedModel,
 		HeaderPin:      r.Header.Get("X-Backend") != "",
-		EstInputTokens: inTok, EstOutputTokens: outTok,
+		EstInputTokens: inTok, EstOutputTokens: outCap,
 	}
 	// recordVerdict attaches the section 26 verdict to a recorded
 	// route entry: the AUTO line and reason when this mode steered
