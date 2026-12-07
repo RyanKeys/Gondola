@@ -1083,6 +1083,45 @@ served model per request, so there is nothing to pin. The modes
 view summarises an auto mode as routing per request by policy,
 naming the default as fallback/incumbent only.
 
+26.11 Estimator tuning (live, v0.13.2). Two scoring inputs in
+26.4 were systematically wrong for the fleet as it now runs, and
+are corrected here; the scoring formula itself — expected =
+queue + cold + wake + generation — is unchanged, and QueueSec
+remains (in-flight + group peers) × GenSec.
+
+(a) Measured output prior. The expected output size was the
+request's explicit cap (max_tokens / num_predict) taken at face
+value, so a client sending a ~34,000-token cap was scored as a
+~21-minute generation while real responses run to a few hundred
+tokens. The estimate now comes from the activity ring: per
+backend+model, the eval_count of completed responses only
+(eval_count > 0; errored or cancelled responses carry none and
+never enter the prior), windowed to the last
+`output_prior_samples` responses (default 50) and trusted once
+at least `output_prior_min_samples` exist (default 5). The
+prior is the window's p90 (nearest rank). Per candidate,
+estOut = min(cap, prior) when both exist — the cap is a ceiling,
+never the estimate — the prior alone when the request names no
+cap, the cap when no prior is trusted, and the 512-token
+default when neither exists. Negative sample counts are a
+config error, as is a trust threshold above the window size.
+
+(b) Openai residency credit. Residency evidence came only from
+/api/ps, which openai-dialect backends (the llama.cpp routers)
+do not serve, so both fleet backends paid the 30 s cold-load
+penalty on every auto decision even with the model visibly hot.
+An openai-dialect backend that is up, and whose most recent
+completed response in the activity ring served its configured
+default model within `residency_credit_minutes` (default 60),
+is credited with that model resident: its ColdSec is 0. A newer
+response for a different model, an entry older than the window,
+or no entry earns no credit. The native path is untouched:
+ollama-dialect backends still evidence residency via /api/ps,
+and the group residency credit of 26.2 is unchanged. The credit
+is applied to a copy of the signal snapshot; the snapshot
+itself is never mutated. Both corrections apply identically to
+the live path and to SHADOW scoring.
+
 ## 27. Model auto-selection (specified and built 2026-12-02; Phase 1)
 
 Motivation: section 26 picks the machine, but the caller still

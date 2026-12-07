@@ -323,6 +323,10 @@ modes:
 		strings.Replace(base, "min_saving_pct: 25", "min_saving_pct: 250", 1),
 		// negative penalty
 		strings.Replace(base, "min_saving_pct: 25", "min_saving_pct: 25, wake_penalty_sec: -5", 1),
+		// negative output prior sample count
+		strings.Replace(base, "min_saving_pct: 25", "min_saving_pct: 25, output_prior_samples: -1", 1),
+		// trust threshold above the window size
+		strings.Replace(base, "min_saving_pct: 25", "min_saving_pct: 25, output_prior_samples: 10, output_prior_min_samples: 20", 1),
 	}
 	for i, content := range bad {
 		if _, err := parseConfig([]byte(content)); err == nil {
@@ -472,4 +476,231 @@ func snapshotServed(served map[string][]string) string {
 		parts = append(parts, n+"="+strings.Join(served[n], ","))
 	}
 	return strings.Join(parts, " ")
+}
+
+// Section 26.11a tests: the measured output prior. A request's
+// output cap (num_predict / max_tokens) is a ceiling, not the
+// estimate: the expected output comes from the serving
+// backend+model's recent eval_count history (p90), with the cap
+// and the 512-token default as fallbacks when there is no trusted
+// history.
+
+func TestAutoOutputPriorCapIsCeiling(t *testing.T) {
+	if got := estOutputTokens(34000, 100); got != 100 {
+		t.Errorf("cap 34000 with prior 100: got %d, want 100 (the prior is the estimate, the cap the ceiling)", got)
+	}
+	if got := estOutputTokens(50, 100); got != 50 {
+		t.Errorf("cap 50 with prior 100: got %d, want 50 (a smaller cap still wins)", got)
+	}
+	if got := estOutputTokens(0, 100); got != 100 {
+		t.Errorf("no cap with prior 100: got %d, want 100", got)
+	}
+}
+
+func TestAutoOutputPriorScoresHugeCapAsPrior(t *testing.T) {
+	c := autoTestConfig(t)
+	p := autoPolicy(t, c)
+	req := autoRequest{
+		Requested: "heavy", Role: "heavy", ActualBackend: "Anton", ActualServed: "qwen3-coder:30b",
+		EstOutputTokens: 34000,
+		OutputPrior:     map[string]int{priorKey("Anton", "qwen3-coder:30b"): 100},
+	}
+	sig := map[string]backendSignals{
+		"Anton":  sigUp(map[string]int64{"qwen3-coder:30b": 7 << 30}), // resident, gen 100/25 = 4s
+		"Jarvis": sigUp(nil),                                          // cold +30s, gen 100/50 = 2s
+	}
+	dec := c.evaluateAuto(p, req, sig)
+	for _, cand := range dec.Candidates {
+		if cand.Backend == "Anton" && cand.GenSec > 10 {
+			t.Errorf("Anton should score off the 100-token prior (4s), not the 34000 cap: %+v", cand)
+		}
+	}
+	if dec.Backend != "Anton" {
+		t.Errorf("with the prior, resident Anton should win: would = %s, candidates %+v", dec.Backend, dec.Candidates)
+	}
+}
+
+func TestAutoOutputPriorNoHistoryFallsBack(t *testing.T) {
+	if got := estOutputTokens(34000, 0); got != 34000 {
+		t.Errorf("cap with no history: got %d, want 34000 (existing behaviour)", got)
+	}
+	if got := estOutputTokens(0, 0); got != defaultEstOutputTokens {
+		t.Errorf("no cap, no history: got %d, want %d", got, defaultEstOutputTokens)
+	}
+	// And a scored request with no prior entry keeps the cap-based
+	// verdict it had before section 26.11a.
+	c := autoTestConfig(t)
+	p := autoPolicy(t, c)
+	req := autoRequest{Requested: "heavy", Role: "heavy", ActualBackend: "Anton", ActualServed: "qwen3-coder:30b", EstOutputTokens: 1000}
+	sig := map[string]backendSignals{
+		"Anton":  sigUp(map[string]int64{"qwen3-coder:30b": 7 << 30}),
+		"Jarvis": {Up: false, Resident: map[string]int64{}, TPS: map[string]float64{}},
+	}
+	dec := c.evaluateAuto(p, req, sig)
+	if dec.Backend != "Anton" {
+		t.Errorf("no-history request should keep the cap-based verdict: would = %s", dec.Backend)
+	}
+}
+
+func TestOutputPriorsFromActivityRing(t *testing.T) {
+	resp := func(backend, model string, evalCount int) activityEntry {
+		return activityEntry{Kind: "response", Backend: backend, Served: model, EvalCount: evalCount}
+	}
+	// p90 of a trusted window: 10 samples, counts 10..100 (newest
+	// first); the nearest-rank p90 is the 9th smallest = 90.
+	var entries []activityEntry
+	for i := 100; i >= 10; i -= 10 {
+		entries = append(entries, resp("Anton", "qwen3:8b", i))
+	}
+	priors := outputPriors(entries, 50, 5)
+	if got := priors[priorKey("Anton", "qwen3:8b")]; got != 90 {
+		t.Errorf("p90 of 10..100: got %d, want 90", got)
+	}
+	// Non-response entries and eval_count <= 0 never enter the prior:
+	// only the 5 eval'd responses count, p90 = 5.
+	mixed := []activityEntry{
+		resp("Anton", "qwen3:8b", 0), // errored or cancelled: no counter
+		{Kind: "route", Backend: "Anton", Served: "qwen3:8b", EvalCount: 777},
+		resp("Anton", "qwen3:8b", 1), resp("Anton", "qwen3:8b", 2),
+		resp("Anton", "qwen3:8b", 3), resp("Anton", "qwen3:8b", 4),
+		resp("Anton", "qwen3:8b", 5),
+	}
+	priors = outputPriors(mixed, 50, 5)
+	if got := priors[priorKey("Anton", "qwen3:8b")]; got != 5 {
+		t.Errorf("filtered window p90: got %d, want 5 (only the eval'd responses count)", got)
+	}
+	// Below the trust threshold: absent.
+	if _, ok := outputPriors(mixed[:4], 50, 5)[priorKey("Anton", "qwen3:8b")]; ok {
+		t.Error("4 samples with a trust threshold of 5 must yield no prior")
+	}
+	// The window keeps the NEWEST `samples` responses, and pairs
+	// stay separate: Anton's newest 3 of 50..10 give p90 50, not
+	// the oldest entries' 30.
+	window := []activityEntry{
+		resp("Anton", "m1", 50), resp("Anton", "m1", 40), resp("Anton", "m1", 30),
+		resp("Anton", "m1", 20), resp("Anton", "m1", 10),
+		resp("Jarvis", "m1", 80), resp("Jarvis", "m1", 70), resp("Jarvis", "m1", 60),
+		resp("Jarvis", "m1", 55), resp("Jarvis", "m1", 50),
+	}
+	priors = outputPriors(window, 3, 1)
+	if got := priors[priorKey("Anton", "m1")]; got != 50 {
+		t.Errorf("window of 3: got %d, want 50 (newest, not oldest)", got)
+	}
+	if got := priors[priorKey("Jarvis", "m1")]; got != 80 {
+		t.Errorf("Jarvis window p90: got %d, want 80", got)
+	}
+}
+
+func TestAutoOutputPriorDefaults(t *testing.T) {
+	c := autoTestConfig(t)
+	p := autoPolicy(t, c)
+	if p.OutputPriorSamples != defaultOutputPriorSamples {
+		t.Errorf("default output_prior_samples: got %d, want %d", p.OutputPriorSamples, defaultOutputPriorSamples)
+	}
+	if p.OutputPriorMinSamples != defaultOutputPriorMinSamples {
+		t.Errorf("default output_prior_min_samples: got %d, want %d", p.OutputPriorMinSamples, defaultOutputPriorMinSamples)
+	}
+}
+
+// Section 26.11b tests: the residency credit for openai-dialect
+// backends. A llama.cpp router has no /api/ps to probe, so the
+// activity ring is the evidence source: a backend whose most recent
+// completed response served its configured default model within the
+// window is credited resident, and its cold-load penalty drops to
+// zero. Older than the window, no entry, or a newer response for a
+// different model: behaviour unchanged.
+
+func TestResidencyCreditFromActivityRing(t *testing.T) {
+	c := &Config{Backends: map[string]BackendCfg{
+		"Llama": {URL: "http://127.0.0.1:3", Dialect: "openai", DefaultModel: "qwen3:30b"},
+		"Anton": {URL: "http://127.0.0.1:1", DefaultModel: "qwen3:8b"},
+	}}
+	bound := time.Duration(defaultResidencyCreditMinutes) * time.Minute
+	// Inside the bound: the most recent completed response served
+	// the default model.
+	entries := []activityEntry{
+		{Kind: "response", Backend: "Llama", Served: "qwen3:30b", Time: time.Now().Add(-5 * time.Minute)},
+	}
+	if !residencyCredit(entries, c, bound)["Llama"] {
+		t.Error("a default-model response 5 minutes ago must earn the credit")
+	}
+	// Outside the bound: behaviour unchanged.
+	entries[0].Time = time.Now().Add(-61 * time.Minute)
+	if residencyCredit(entries, c, bound)["Llama"] {
+		t.Error("a response older than the bound must not earn the credit")
+	}
+	// No entry: behaviour unchanged.
+	if len(residencyCredit(nil, c, bound)) != 0 {
+		t.Error("no response entry must yield no credit")
+	}
+	// The most recent completed response served a different model:
+	// the default model's residency is not evidenced.
+	newer := []activityEntry{
+		{Kind: "response", Backend: "Llama", Served: "other:7b", Time: time.Now()},
+		{Kind: "response", Backend: "Llama", Served: "qwen3:30b", Time: time.Now().Add(-time.Minute)},
+	}
+	if residencyCredit(newer, c, bound)["Llama"] {
+		t.Error("a newer response for a different model must not earn the credit")
+	}
+	// A non-openai backend is never credited from the ring: /api/ps
+	// is its evidence source.
+	native := []activityEntry{
+		{Kind: "response", Backend: "Anton", Served: "qwen3:8b", Time: time.Now()},
+	}
+	if residencyCredit(native, c, bound)["Anton"] {
+		t.Error("a non-openai backend must not earn the ring credit")
+	}
+}
+
+func TestAutoResidencyCreditZeroesColdLoadPenalty(t *testing.T) {
+	c := &Config{Backends: map[string]BackendCfg{
+		"Llama": {URL: "http://127.0.0.1:3", Dialect: "openai", DefaultModel: "qwen3:8b", Tier: "light"},
+	}}
+	d := NewDispatcher(c)
+	p := AutoCfg{}.withDefaults()
+	sig := map[string]backendSignals{"Llama": sigUp(nil)}
+
+	// No ring evidence: the full cold-load penalty stands.
+	dec := c.evaluateAuto(p, autoRequest{}, sig)
+	if len(dec.Candidates) != 1 {
+		t.Fatalf("expected one candidate, got %+v", dec.Candidates)
+	}
+	if dec.Candidates[0].Resident || dec.Candidates[0].ColdSec != p.ColdLoadPenaltySec {
+		t.Errorf("without credit the openai backend pays the cold-load penalty: %+v", dec.Candidates[0])
+	}
+
+	// A default-model response inside the bound credits residency:
+	// ColdSec drops to zero, and the snapshot is not mutated.
+	d.activity.add(activityEntry{Kind: "response", Backend: "Llama", Served: "qwen3:8b"})
+	credited := d.withResidencyCredit(sig, p)
+	dec = c.evaluateAuto(p, autoRequest{}, credited)
+	if !dec.Candidates[0].Resident || dec.Candidates[0].ColdSec != 0 {
+		t.Errorf("credited backend must score as resident with no cold load: %+v", dec.Candidates[0])
+	}
+	if _, ok := sig["Llama"].Resident["qwen3:8b"]; ok {
+		t.Error("withResidencyCredit must not mutate the original snapshot")
+	}
+
+	// The credit applies only while the backend is up.
+	down := map[string]backendSignals{"Llama": {Up: false, Resident: map[string]int64{}, TPS: map[string]float64{}}}
+	if got := d.withResidencyCredit(down, p)["Llama"]; got.Resident["qwen3:8b"] != 0 || len(got.Resident) != 0 {
+		t.Errorf("a down backend must not earn the credit: %+v", got)
+	}
+}
+
+func TestAutoResidencyCreditDefaults(t *testing.T) {
+	p := AutoCfg{}.withDefaults()
+	if p.ResidencyCreditMinutes != defaultResidencyCreditMinutes {
+		t.Errorf("default residency_credit_minutes: got %d, want %d", p.ResidencyCreditMinutes, defaultResidencyCreditMinutes)
+	}
+	c := autoTestConfig(t)
+	if got := autoPolicy(t, c); got.ResidencyCreditMinutes != defaultResidencyCreditMinutes {
+		t.Errorf("auto policy default residency_credit_minutes: got %d, want %d", got.ResidencyCreditMinutes, defaultResidencyCreditMinutes)
+	}
+	autoMode := c.Modes["auto"]
+	autoMode.Auto = &AutoCfg{ResidencyCreditMinutes: -1}
+	c.Modes["auto"] = autoMode
+	if err := c.validate(); err == nil {
+		t.Error("negative residency_credit_minutes must fail validation")
+	}
 }

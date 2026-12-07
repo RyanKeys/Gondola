@@ -17,14 +17,18 @@ import (
 // through a dispatcher whose current mode is the auto mode and
 // observe which backend actually serves.
 
-func liveSteer(t *testing.T, c *Config, model, role string, estOut int, sig map[string]backendSignals) (autoDecision, Decision, bool) {
+func liveSteer(t *testing.T, c *Config, model, role string, estOut int, sig map[string]backendSignals, priors ...map[string]int) (autoDecision, Decision, bool) {
 	t.Helper()
 	mode := c.Modes["auto"]
 	fallback, err := c.Resolve(model, "", mode)
 	if err != nil {
 		t.Fatalf("Resolve(%q): %v", model, err)
 	}
-	dec := c.liveAutoDecision(mode, model, role, estOut, sig)
+	var priorMap map[string]int
+	if len(priors) > 0 {
+		priorMap = priors[0]
+	}
+	dec := c.liveAutoDecision(mode, model, role, estOut, priorMap, sig)
 	final, steered := decisionFromAuto(dec, fallback, model)
 	return dec, final, steered
 }
@@ -220,7 +224,7 @@ func TestFormatAutoLine(t *testing.T) {
 	sig := map[string]backendSignals{"Anton": anton, "Jarvis": sigUp(nil)}
 	mode := c.Modes["auto"]
 	fallback, _ := c.Resolve("heavy", "", mode)
-	dec := c.liveAutoDecision(mode, "heavy", "heavy", 1000, sig)
+	dec := c.liveAutoDecision(mode, "heavy", "heavy", 1000, nil, sig)
 	final, steered := decisionFromAuto(dec, fallback, "heavy")
 	req := autoRequest{Requested: "heavy", Role: "heavy"}
 	line, activity := formatAuto("auto", req, dec, final, steered)
