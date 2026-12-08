@@ -17,6 +17,25 @@ All notable changes to gondola are recorded here. The format follows
   and is documented as a mix-in alternative, no longer the
   presented default. Docs only — no code or behaviour change.
 
+## [0.15.1] — 2026-12-07
+
+### Added
+
+- **In-flight snapshot — `GET /admin/now`** (status-indication
+  spec Part C; SPEC §15.6): the present tense the activity ring
+  cannot give. A mutex-guarded in-flight registry tracks every
+  routed request from proxy start (`queued`) through its first
+  response byte (`generating`) to completion or client
+  disconnect, and the new endpoint reports per request the
+  model/role as requested, the served model, backend, state, and
+  whole seconds in that state, plus the §26 estimator's token
+  sizes. Observability only — no routing, estimation, or mode
+  behaviour changes — and the registry is the one §30's admission
+  queue will extend. New tests in `now_test.go` cover the
+  lifecycle, the state clock, the endpoint shape and admin gate,
+  and the proxy path end to end, including byte-exact
+  pass-through of a named model.
+
 ## [0.15.0] — 2026-12-04
 
 Numbered to follow §28's 0.14.0 (PR #10, still open when this

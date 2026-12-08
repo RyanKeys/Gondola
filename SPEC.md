@@ -487,6 +487,7 @@ this section and the code's technical summary.
 - `GET /ui` — one embedded HTML page: current mode and mode switching,
   backend health, the recent-activity table, and the config editor.
 - `GET /admin/activity` — the activity ring as JSON, newest first.
+- `GET /admin/now` — the in-flight snapshot as JSON (see 15.6).
 - `GET /admin/config` — the config file's text (see 15.3).
 - `PUT /admin/config` — replace the config file's text (see 15.3).
 - Mode switching from the page uses the existing `POST /mode` (§7).
@@ -530,6 +531,44 @@ and keeps it in `sessionStorage` only.
 open and closed, token redaction on GET, rejection of an invalid save
 (file and backup untouched), and a valid save's token round trip and
 `.bak` backup.
+
+### 15.6 In-flight snapshot — `GET /admin/now`
+
+Status: shipped in 0.15.1 (2026-12-07), as Part C of the
+status-indication spec (2026-12-07).
+
+The activity ring is history; this endpoint is the present tense.
+The proxy keeps a small mutex-guarded in-flight registry: an entry
+is added when a routed request starts, marked `generating` at the
+response's first byte, and removed when the request completes or
+the client disconnects. A request is `queued` from the moment
+Gondola has committed to a backend until the first byte returns —
+wake waits, engine swaps, and backend-side queuing all live in
+that window.
+
+`GET /admin/now` returns `{"inflight": [...]}`, oldest first, one
+object per in-flight request: `requested` (the model as asked),
+`role` (when the request routed as a role), `served`, `backend`,
+`path`, `mode`, `state` (`queued` / `generating`),
+`seconds_in_state` (whole seconds in the current state; the clock
+restarts at the queued→generating transition), and the section 26
+estimator's `est_input_tokens` / `est_output_tokens`. The registry
+is in-memory like the ring — a live view, not an audit trail — and
+follows the §10 admin rule via the same gate as `/admin/activity`.
+
+Observability only: nothing in the registry feeds back into
+routing, estimation, or mode behaviour, and a named model is
+observed exactly as asked — never substituted, never reordered.
+The section 30 admission queue extends this registry rather than
+inventing a second one.
+
+`now_test.go` covers the registry lifecycle and state transitions,
+the seconds-in-state clock (monotonic within a state, restarting
+at the transition), the endpoint's response shape and admin gate,
+and the proxy path end to end: queued before the first byte,
+generating after it, removal on completion and on client
+disconnect, with a named model's response delivered byte for
+byte.
 
 ## 16. Structured settings
 

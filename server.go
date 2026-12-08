@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const version = "0.15.0"
+const version = "0.15.1"
 
 // Dispatcher is the running proxy.
 type Dispatcher struct {
@@ -22,6 +22,7 @@ type Dispatcher struct {
 	groups   map[string]*groupState // engine groups (section 25)
 	cfgPath  string                 // config file on disk, for the web UI editor (section 15)
 	inflight *inflightCounter       // routed-but-unfinished requests per backend (section 26)
+	now      *inflightRegistry      // in-flight snapshot for /admin/now (status spec Part C)
 	sigCache signalCache            // shadow signal snapshots (section 26)
 	serving  *servingTracker        // llama.cpp router serving state (section 28)
 	warm     *warmer                // warm residency loop state (section 24)
@@ -36,6 +37,7 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 		activity: newActivityLog(),
 		groups:   buildGroups(cfg),
 		inflight: newInflightCounter(),
+		now:      newInflightRegistry(),
 		serving:  newServingTracker(cfg),
 		warm:     newWarmer(cfg),
 	}
@@ -74,6 +76,7 @@ func (d *Dispatcher) Routes() http.Handler {
 	mux.HandleFunc("GET /modes", d.handleModes)
 	mux.HandleFunc("GET /ui", d.handleUI)
 	mux.HandleFunc("GET /admin/activity", d.handleActivity)
+	mux.HandleFunc("GET /admin/now", d.handleNow)
 	mux.HandleFunc("GET /admin/config", d.handleConfigGet)
 	mux.HandleFunc("PUT /admin/config", d.handleConfigPut)
 	mux.HandleFunc("GET /admin/settings", d.handleSettingsGet)
@@ -315,6 +318,17 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	}
 	d.inflight.inc(dec.Backend)
 	defer d.inflight.dec(dec.Backend)
+	// The in-flight registry (status spec Part C): the request is
+	// queued from here — wake, swap, and connect all happen inside
+	// that window — generating from the first response byte (the
+	// copy loop below), and gone when this handler returns, on
+	// completion or client disconnect alike. Observation only.
+	nowID := d.now.add(inflightEntry{
+		Requested: model, Role: shadowRole, Served: dec.ServedModel,
+		Backend: dec.Backend, Path: path, Mode: modeName,
+		InTok: inTok, OutCap: outCap,
+	})
+	defer d.now.remove(nowID)
 	// Warm residency's traffic guard (section 24.7) watches real
 	// routed work per backend; the completion note in finish()
 	// below refreshes the mark when the work actually ends.
@@ -452,6 +466,7 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 			chunks++
 			if firstByteMs < 0 {
 				firstByteMs = time.Since(t0).Milliseconds()
+				d.now.markGenerating(nowID)
 			}
 			tail.Write(buf[:n])
 			if flusher != nil {
