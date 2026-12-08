@@ -25,6 +25,14 @@ type settingsDoc struct {
 	DefaultMode string                `json:"default_mode"`
 	Modes       map[string]ModeCfg    `json:"modes"`
 	Server      settingsServer        `json:"server"`
+	// The top-level tuning fields ride along explicitly: a save
+	// rebuilds the Config from this document, so any Config field
+	// absent here is silently dropped by a console save
+	// (queue_aging_sec was exactly that bug until section 31).
+	QueueAgingSec        int            `json:"queue_aging_sec,omitempty"`
+	BackgroundOutputCap  int            `json:"background_output_cap,omitempty"`
+	BackgroundOutputCaps map[string]int `json:"background_output_caps,omitempty"`
+	AbortWaitSec         int            `json:"abort_wait_sec,omitempty"`
 }
 
 type settingsServer struct {
@@ -44,15 +52,23 @@ func docFromConfig(c *Config) settingsDoc {
 			StateFile:   c.Server.StateFile,
 			WakeTimeout: c.Server.WakeTimeout,
 		},
+		QueueAgingSec:        c.QueueAgingSec,
+		BackgroundOutputCap:  c.BackgroundOutputCap,
+		BackgroundOutputCaps: c.BackgroundOutputCaps,
+		AbortWaitSec:         c.AbortWaitSec,
 	}
 }
 
 func (doc settingsDoc) toConfig(token string) *Config {
 	c := &Config{
-		Backends:    doc.Backends,
-		Roles:       doc.Roles,
-		DefaultMode: doc.DefaultMode,
-		Modes:       doc.Modes,
+		Backends:             doc.Backends,
+		Roles:                doc.Roles,
+		DefaultMode:          doc.DefaultMode,
+		Modes:                doc.Modes,
+		QueueAgingSec:        doc.QueueAgingSec,
+		BackgroundOutputCap:  doc.BackgroundOutputCap,
+		BackgroundOutputCaps: doc.BackgroundOutputCaps,
+		AbortWaitSec:         doc.AbortWaitSec,
 	}
 	c.Server.Listen = doc.Server.Listen
 	c.Server.StateFile = doc.Server.StateFile

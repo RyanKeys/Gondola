@@ -17,6 +17,64 @@ All notable changes to gondola are recorded here. The format follows
   and is documented as a mix-in alternative, no longer the
   presented default. Docs only — no code or behaviour change.
 
+## [0.17.0] — 2026-12-07
+
+### Added
+
+- **Background output bounds** (SPEC §31): §30 decided who
+  starts and in what order; nothing bounded how long a
+  background generation may hold a backend — the same evening,
+  one lane report generation ran 10,559 tokens (≈5.6 minutes)
+  on the light backend's single slot while an interactive
+  request queued behind it and died at its client's 300s
+  timeout. Two mechanisms, both scoped to the background
+  class (§30's declared classes; `X-Priority` reclasses a
+  request for both, in both directions):
+  - **Output clamp** (§31.1): a background request's output
+    cap is rewritten before estimation and proxying — a cap
+    above the ceiling is lowered to it, no cap has it
+    inserted, a cap at or below stands. The ceiling is the
+    new top-level `background_output_cap` (default 2048,
+    ≈60s of generation on the light backend), with per-role
+    overrides in `background_output_caps` (a role value of 0
+    exempts the role; the operator grants exceptions in
+    config, never a client header). Clamping happens before
+    the §26 estimate, so scoring, admission, and the clamp
+    price the same request; the fire is logged (`CLAMP ...`)
+    and marked `clamped` in `GET /admin/now`. Interactive and
+    normal requests are never clamped, and a clamped request
+    is served by the model it named, its body differing in at
+    most the cap field.
+  - **Preempt-by-abort** (§31.2): when an interactive request
+    has queued beyond `abort_wait_sec` (new top-level field,
+    default 60) behind background work on a budgeted backend,
+    Gondola aborts the one background generation whose release
+    would admit the waiter — the longest-running qualifying
+    one — by cancelling the Gondola-held child context every
+    admitted request's upstream call now runs under (the
+    backend sees an ordinary client disconnect). Guardrails:
+    one abort per interactive wait, a per-backend cooldown
+    equal to the threshold, interactive and normal generations
+    are never candidates, and no abort fires when the release
+    would not actually admit the waiter. The aborted client
+    receives HTTP 499 with `{"error": "generation aborted
+    for interactive priority"}` when nothing was written, or
+    a truncated stream when generation had begun; the record
+    is a 499 route entry labelled `aborted for interactive
+    priority` with no response entry, so a killed generation's
+    partial token count never enters the §26.11a output
+    priors. An `ABORT ...` log line records the waiter's wait
+    and the aborted generation's run.
+
+### Fixed
+
+- **`queue_aging_sec` survives console saves** (§31): the
+  field lived in the config but not in the structured
+  settings document, so saving settings from the console
+  silently dropped it (back to the 300s default). It — and
+  the new §31 fields — now round-trip through
+  `/admin/settings`.
+
 ## [0.16.0] — 2026-12-07
 
 ### Added

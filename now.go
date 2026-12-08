@@ -57,6 +57,12 @@ type inflightEntry struct {
 	// controller for queued entries.
 	Class    string
 	effClass string
+
+	// Section 31.1: whether the background output clamp rewrote
+	// this request's output cap before proxying. OutCap above
+	// already carries the effective (clamped) cap; this flag is
+	// why a generating background request will end on schedule.
+	Clamped bool
 }
 
 // inflightView is one registry entry as GET /admin/now reports it.
@@ -76,6 +82,7 @@ type inflightView struct {
 	QueuePosition   int    `json:"queue_position,omitempty"`
 	PriorityClass   string `json:"priority_class,omitempty"`
 	EffectiveClass  string `json:"effective_class,omitempty"`
+	Clamped         bool   `json:"clamped,omitempty"`
 }
 
 // inflightRegistry is the mutex-guarded set of in-flight requests.
@@ -156,6 +163,7 @@ func (r *inflightRegistry) snapshot() []inflightView {
 			EstTokens:       e.EstTokens,
 			QueuePosition:   e.queuePos,
 			PriorityClass:   e.Class,
+			Clamped:         e.Clamped,
 		}
 		// The effective class is reported only when aging has
 		// promoted the entry past its declared class (section
@@ -166,6 +174,19 @@ func (r *inflightRegistry) snapshot() []inflightView {
 		out = append(out, v)
 	}
 	return out
+}
+
+// requestedModel returns the model a registered request named,
+// or "" for an unknown id. The admission controller reads it for
+// the section 31.2 ABORT log line, which is written on the
+// waiter's behalf and names the model the waiter asked for.
+func (r *inflightRegistry) requestedModel(id uint64) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.entries[id]; ok {
+		return e.Requested
+	}
+	return ""
 }
 
 // setQueuePos records an entry's position in its backend's

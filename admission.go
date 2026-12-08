@@ -14,7 +14,9 @@ import (
 // removal, and the wake interaction; stage B adds priority
 // classes, the X-Priority header, and aging; stage C adds the
 // honest cancellation labels, recorded in server.go where the
-// queued wait returns).
+// queued wait returns). Section 31.2's preempt-by-abort is
+// planned from this file's queue loop; its registry of admitted
+// generations lives in abort.go.
 //
 // A backend with a declared max_context has a token budget.
 // Gondola tracks the sum of admitted-but-unfinished requests'
@@ -130,6 +132,7 @@ type admissionWaiter struct {
 	nowID      uint64
 	class      priorityClass // declared class (role default or X-Priority)
 	enqueuedAt time.Time     // original enqueue time: the FIFO tie-break, never aged
+	abortUsed  bool          // section 31.2: this wait has already authorised its one abort
 }
 
 // backendQueue is one budgeted backend's admission state.
@@ -151,15 +154,26 @@ type admissionController struct {
 	queues   map[string]*backendQueue // only backends with a declared budget
 	aging    time.Duration            // section 30.2 aging step (queue_aging_sec, defaulted)
 	nowFn    func() time.Time         // the aging clock; tests substitute a fake
+
+	// Section 31.2 (preempt-by-abort): the admitted generations
+	// Gondola may end, the per-backend cooldown, and the log
+	// sink (wired by NewDispatcher; nil in unit tests).
+	abortWait time.Duration // threshold (abort_wait_sec, defaulted); also the cooldown span
+	gens      map[uint64]*admittedGen
+	lastAbort map[string]time.Time
+	logf      func(format string, args ...any)
 }
 
 func newAdmissionController(cfg *Config, inflight *inflightCounter, reg *inflightRegistry) *admissionController {
 	a := &admissionController{
-		inflight: inflight,
-		reg:      reg,
-		queues:   map[string]*backendQueue{},
-		aging:    cfg.queueAging(),
-		nowFn:    time.Now,
+		inflight:  inflight,
+		reg:       reg,
+		queues:    map[string]*backendQueue{},
+		aging:     cfg.queueAging(),
+		nowFn:     time.Now,
+		abortWait: cfg.abortWait(),
+		gens:      map[uint64]*admittedGen{},
+		lastAbort: map[string]time.Time{},
 	}
 	for _, name := range cfg.BackendNames() {
 		if budget := cfg.Backends[name].MaxContext; budget > 0 {
@@ -291,9 +305,11 @@ func (a *admissionController) queued(backend string) int {
 // (aging included), FIFO by original enqueue time within the
 // class. A waiter that is not the head sleeps on, however well it
 // would fit — head-of-line blocking is what keeps the budget
-// accounting and the class order the same fact. Nothing here
-// interrupts a request already admitted: preemption is not a
-// queue operation.
+// accounting and the class order the same fact. Admission
+// itself never interrupts a request already admitted; the one
+// fenced exception is section 31.2's preempt-by-abort, planned
+// from this loop when an interactive waiter crosses its
+// threshold (abort.go).
 //
 // Wake interaction (section 30.2.3): a fresh arrival never queues
 // behind a wake. When the queue is empty and the request fits —
@@ -347,6 +363,19 @@ func (a *admissionController) acquire(ctx context.Context, backend string, size 
 		a.mu.Lock()
 		a.refreshPositionsLocked(q)
 		if a.headLocked(q, a.nowFn()) != w || !a.fitsLocked(q, w.size) {
+			// Blocked. Section 31.2: an interactive waiter past
+			// the abort threshold may depose the one background
+			// generation whose release would admit it. Planning
+			// happens here, under the lock (it mutates the
+			// guardrail state); firing — the ABORT log line and
+			// the cancel — happens outside it. The cancelled
+			// generation's unwind releases its charge and
+			// broadcasts, which wakes this loop to re-check.
+			if act := a.planAbortLocked(q, w, ctx); act != nil {
+				a.mu.Unlock()
+				act.fire()
+				a.mu.Lock()
+			}
 			continue
 		}
 		// Head of the queue, and it fits. The liveness gate: a
