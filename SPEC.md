@@ -795,6 +795,180 @@ settings alone only on the operator's word after Phase 1 evidence
 rollback. Non-goals: moving brain/utility/coder, multi-model
 Strata serving, Jarvis's Strata, embeddings through Strata.
 
+## 24. Warm residency (specified 2026-11-26; adapted to llama.cpp routers and built 2026-12-04)
+
+Motivation: when a request routes to a model that is not
+currently loaded on a backend, the load dominates latency.
+Measured on the reference fleet: a heavy request in November
+took 53 s end to end, most of it model load, at ~58 tok/s
+generation; on 2026-12-04 a fresh Hermes session stalled for
+minutes, twice in one morning, while JARVIS's router loaded
+the 14B before the first token. The load, not the inference,
+is the latency problem. Gondola therefore keeps a configured
+set of models loaded ("warm") on each backend, so routed
+requests skip the load. Client requests are never created,
+mutated, or delayed by this feature.
+
+Adaptation note: this section was first specified on
+2026-11-26 against Ollama backends (load-without-generating
+plus a keep-alive horizon). The fleet has since consolidated
+on llama.cpp routers (section 23's openai dialect), and the
+mechanism below is the router one. The deltas from the
+original draft are: residency is asserted through the
+router's own API instead of Ollama's (24.3); the dialect
+polarity of the config rule is reversed — `warm` now
+requires a router backend (24.2); router residency does not
+expire, so there is no keep-alive re-assertion cadence; and
+a traffic-safety skip (24.7) was added, because on a
+single-slot router a warm load evicts whatever is resident.
+The design — per-backend exact model names, mode-scoped
+eligibility, never wake, never unload, no client impact —
+is unchanged from the draft.
+
+24.1 Config. A backend gains `warm`: a list of exact model
+names as the backend's router knows them (the same namespace
+as `default_model`; on the reference fleet, `qwen3-8b`,
+`qwen3-14b`, `qwen3-coder-30b`, `qwen3-4b-instruct`). Roles
+are not accepted in the list: residency is a property of a
+backend × model pair, and a role's model varies by backend
+and mode. Absent or empty `warm` disables the feature for
+that backend; existing configurations are unaffected.
+
+24.2 Validation. A duplicate entry, an empty entry, or a
+non-list value is a startup error with a clear message. A
+`warm` list on a backend that does not speak the openai
+dialect is also a startup error, not a silent no-op: v1
+warming works through the llama.cpp router API, and an
+Ollama backend's residency remains Ollama's own keep-alive
+business. Whether a named model exists on the backend
+cannot be known at startup — backends may be asleep, and
+warming must never wake them (24.5) — so a missing model is
+a runtime condition (24.9), not a config error.
+
+24.3 Residency maintenance. A single background loop runs
+every 60 s (plus one pass at startup). On each pass, for
+every eligible backend (24.6) with a `warm` list, gondola
+reads the router's `GET /models`: a warm model reported
+`loaded` is resident and needs nothing — router residency
+does not expire, so there is no re-assertion cadence; a
+warm model reported `unloaded` is loaded with
+`POST /models/load {"model": "<name>"}`, and the load is
+confirmed by a `GET /models` readback before the model is
+recorded resident — the router's status can lag the load
+by a few seconds (observed live on Anton), so the readback
+polls briefly before the outcome is believed either way. No tokens are ever generated
+by warm traffic: the load endpoint starts the model without
+a prompt. The load call uses its own bounded client (120 s),
+never the unbounded proxy client. A model the router
+reports as `loading` (someone else is loading it) is left
+alone for that pass.
+
+24.4 Pass-through guarantee. Warm traffic is originated by
+gondola, addressed to the backend's router API, and carries
+no client data. No client request is modified, and none
+waits for a warm assertion: maintenance runs in the refresh
+loop, never in the request path, and a request that arrives
+to a cold model behaves exactly as it does without the
+feature.
+
+24.5 Wake behavior. Warming must never wake a sleeping
+backend. Only real requests wake (section 18). A backend
+that is unreachable (probed per dialect, section 23.4) is
+skipped silently by the refresh loop; residency is
+established when the backend is next observed up, including
+after a real request wakes it.
+
+24.6 Modes. A backend is eligible for warming only while it
+is active in the current mode — the mode's default or named
+by at least one role assignment. A backend the mode marks
+ignored (or merely on-call by prefix) is never warmed: in
+the reference fleet's home mode the gaming PC is ignored, so
+nothing is held in its VRAM while its owner plays.
+Eligibility is recomputed on every pass, so a mode change
+takes effect without restart. Models on a backend that
+leaves the active set are not actively unloaded — gondola
+issues no unload calls; the router reclaims them on its own
+terms (on a multi-slot router they simply stay until
+evicted; gondola does not manage that).
+
+24.7 Traffic safety. A warm load on a single-slot router
+(Anton runs `--models-max 1`) evicts the resident model, so
+asserting warmth must never swap a model out from under
+work: a backend with in-flight proxied requests is skipped
+for that pass, and so is a backend where a model other
+than the warm candidate served a request within the last
+5 minutes (a batch queue's inter-request gaps are still
+live work). The skip is logged (WARM-SKIP). On a multi-slot
+router the same rule is merely conservative; it costs at
+most one pass of delay.
+
+24.8 Engine groups. Per section 25.9: a warm assertion
+against a grouped backend that is not its group's resident
+is skipped and logged — warm never triggers a swap, and
+never calls the group agent.
+
+24.9 Failure behavior. Warming can never fail a request;
+all warm-path errors are confined to the loop and the log. A
+failed assertion (backend busy, load error) is recorded as
+the model's last error and retried on the next pass — the
+60 s loop is the only cadence, there is no retry storm. If
+a warm model is absent from the router's model list, the
+assertion is skipped, a WARM-FAIL line is logged once per
+pass as a configuration problem, and the error is recorded
+in the residency state, so a typo'd warm entry is visible
+rather than silent. A backend that answers its dialect
+probe but whose `/models` does not return the router shape
+(a non-router OpenAI server) is marked unsupported for
+warming: a WARM-UNSUPPORTED entry is logged in the activity
+feed once per backend per hour, and the backend is skipped
+thereafter. Nothing about an unsupported backend affects
+routing to it.
+
+24.10 Observability. `/admin/settings` gains a `warm`
+object: per backend with a warm list, each model's
+`resident` flag (last observed), `last_asserted` time, and
+`last_error`, plus the backend's `unsupported` flag — read
+from the loop's state. The router remains the ground truth
+for what is loaded; the console's backend view already
+reflects backend-reported models. Warm assertions do not
+enter the activity ring and are not counted in request
+statistics or throughput — the feed is a record of client
+delegations. The hourly WARM-UNSUPPORTED notice (24.9) is
+the only activity trace, and it is an admin event, not
+request traffic.
+
+24.11 Testing requirements. Config: valid `warm` parses;
+duplicates, empty entries, non-list values, and `warm` on
+an Ollama-dialect backend are startup errors. Maintenance:
+a cold warm model is loaded via the router load endpoint
+and, once resident, draws no further load calls across
+passes. Eligibility: a mode-ignored backend receives no
+warm traffic at all; on mode change, eligibility follows
+the new mode without restart. No-wake: a sleeping backend
+with a MAC receives no warm traffic and no magic packet.
+Traffic safety: a backend with an in-flight request, or
+one that just served a different model, is skipped.
+Groups: a non-resident grouped backend is skipped; the
+resident one is warmed. Failure isolation: with a warm
+model deleted from the backend, client requests to other
+models succeed and the error appears in the residency
+state; a non-router backend is marked unsupported and
+noted in activity at most once an hour. Pass-through: a
+client request issued while a warm load is in progress is
+forwarded byte-identical and answered without waiting for
+the load. Statistics: warm assertions appear in neither
+the activity ring nor the throughput summary.
+
+24.12 Reference-fleet starting point (operator guidance,
+not code). Always-on backend: `warm: [qwen3-8b]`, its brain
+model. Gaming backend: `warm: [qwen3-14b]` — in away/dev it
+stays ready; in home it is ignored and therefore never
+warmed. Coder and heavy are deliberately excluded from the
+starting sets: their jobs on this fleet are batch-shaped
+and pay one cold load per run, while their residency cost
+on a shared card is paid all day. An operator who disagrees
+can add them; the config permits it.
+
 ## 25. Engine groups — one resident engine per GPU (specified 2026-11-29)
 
 Motivation: Anton's 8GB card holds exactly one big engine at a
