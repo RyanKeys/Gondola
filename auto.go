@@ -592,13 +592,20 @@ func outputPriors(entries []activityEntry, samples, minSamples int) map[string]i
 // --- runtime wiring: in-flight counts and signal snapshots ---
 
 // inflightCounter tracks gondola's own routed-but-unfinished
-// requests per backend (section 26.3).
+// requests per backend (section 26.3). Section 30.1 admission
+// accounting extends it with a per-backend token sum beside the
+// count: the sum of the admitted requests' estimated sizes. The
+// section 26.4 QueueSec term still reads counts only; the token
+// sum is admission's alone.
 type inflightCounter struct {
 	mu     sync.Mutex
 	counts map[string]int
+	tokens map[string]int
 }
 
-func newInflightCounter() *inflightCounter { return &inflightCounter{counts: map[string]int{}} }
+func newInflightCounter() *inflightCounter {
+	return &inflightCounter{counts: map[string]int{}, tokens: map[string]int{}}
+}
 
 func (c *inflightCounter) inc(name string) {
 	c.mu.Lock()
@@ -618,6 +625,34 @@ func (c *inflightCounter) get(name string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.counts[name]
+}
+
+// charge adds an admitted request's estimated size to the
+// backend's in-flight token sum (section 30.1).
+func (c *inflightCounter) charge(name string, tokens int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tokens[name] += tokens
+}
+
+// uncharge removes a completed request's admitted estimate from
+// the sum. The release is exact — the admitted estimate is
+// subtracted, whatever the response actually measured (section
+// 30.1: admission never retcons).
+func (c *inflightCounter) uncharge(name string, tokens int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tokens[name] -= tokens
+	if c.tokens[name] < 0 {
+		c.tokens[name] = 0
+	}
+}
+
+// charged returns the backend's in-flight token sum.
+func (c *inflightCounter) charged(name string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tokens[name]
 }
 
 // signalCacheTTL bounds how stale a shadow signal snapshot may be;

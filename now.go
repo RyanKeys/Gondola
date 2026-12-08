@@ -42,6 +42,21 @@ type inflightEntry struct {
 	state     string
 	startedAt time.Time
 	stateAt   time.Time // when the current state began
+
+	// Section 30: the admission estimate (input + reserved
+	// output) for backends with a declared budget, and the
+	// request's 1-based position in that backend's admission
+	// queue while it waits (0 once admitted or when the backend
+	// has no budget). Maintained by the admission controller.
+	EstTokens int
+	queuePos  int
+
+	// Section 30.2: the request's declared priority class, and
+	// its effective class once aging has promoted it (empty
+	// while the two agree). Maintained by the admission
+	// controller for queued entries.
+	Class    string
+	effClass string
 }
 
 // inflightView is one registry entry as GET /admin/now reports it.
@@ -57,6 +72,10 @@ type inflightView struct {
 	SecondsInState  int64  `json:"seconds_in_state"`
 	EstInputTokens  int    `json:"est_input_tokens,omitempty"`
 	EstOutputTokens int    `json:"est_output_tokens,omitempty"`
+	EstTokens       int    `json:"est_tokens,omitempty"`
+	QueuePosition   int    `json:"queue_position,omitempty"`
+	PriorityClass   string `json:"priority_class,omitempty"`
+	EffectiveClass  string `json:"effective_class,omitempty"`
 }
 
 // inflightRegistry is the mutex-guarded set of in-flight requests.
@@ -128,15 +147,47 @@ func (r *inflightRegistry) snapshot() []inflightView {
 	out := make([]inflightView, 0, len(r.order))
 	for _, id := range r.order {
 		e := r.entries[id]
-		out = append(out, inflightView{
+		v := inflightView{
 			ID: e.id, Requested: e.Requested, Role: e.Role, Served: e.Served,
 			Backend: e.Backend, Path: e.Path, Mode: e.Mode, State: e.state,
 			SecondsInState:  int64(now.Sub(e.stateAt) / time.Second),
 			EstInputTokens:  e.InTok,
 			EstOutputTokens: e.OutCap,
-		})
+			EstTokens:       e.EstTokens,
+			QueuePosition:   e.queuePos,
+			PriorityClass:   e.Class,
+		}
+		// The effective class is reported only when aging has
+		// promoted the entry past its declared class (section
+		// 30.5); while the two agree the field stays empty.
+		if e.effClass != "" && e.effClass != e.Class {
+			v.EffectiveClass = e.effClass
+		}
+		out = append(out, v)
 	}
 	return out
+}
+
+// setQueuePos records an entry's position in its backend's
+// admission queue (section 30): 1 is the head, 0 clears the
+// position (admitted, or never queued). Unknown ids are a no-op.
+func (r *inflightRegistry) setQueuePos(id uint64, pos int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.entries[id]; ok {
+		e.queuePos = pos
+	}
+}
+
+// setEffectiveClass records a queued entry's aged priority class
+// (section 30.2); an empty string clears it (admitted, or never
+// queued). Unknown ids are a no-op.
+func (r *inflightRegistry) setEffectiveClass(id uint64, class string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.entries[id]; ok {
+		e.effClass = class
+	}
 }
 
 // handleNow serves GET /admin/now (status-indication spec Part C):

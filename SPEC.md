@@ -1665,3 +1665,140 @@ host/port stay operator territory). A Jarvis host agent —
 manual tier is the Jarvis story until one exists.
 Embedding/pooling parameters and sampling defaults (client
 concerns).
+
+## 30. Admission control and queue priority (specified and built 2026-12-07)
+
+Approved by Ryan 2026-12-07 with the draft's eight decisions
+(D1–D8) resolved as recommended: the budget is the backend's
+declared `max_context` (D1); an oversize request is admitted
+alone, never rejected (D2); priority is role defaults plus the
+`X-Priority` header (D3); starvation is guarded by aging (D4);
+the status spec's Part C registry shipped first and this
+section extends it (D5); admission applies in all modes (D7);
+a queued wait has no Gondola-side timeout (D8). Ships in
+v0.16.0.
+
+30.1 Problem. Gondola was the only component that saw every
+request's size and sender before commitment, and it did no
+scheduling. Evidence, 2026-12-07: Anton's llama.cpp router
+holds one 65,536-token KV pool; Gondola passed a 24,112-token
+brain turn and a 41,975-token coder turn through together
+(66,087 > 65,536) and the router killed both mid-flight when
+the pool ran dry. Afterwards the router's priority-less FIFO
+held a 6m05s background coder turn while the operator's
+interactive chat retries timed out and died — and the activity
+UI labelled those dead turns 502 "backend connect failed,"
+blaming a backend that never failed. Anton-side mitigations
+(router `parallel = 1`, Hermes's 300s stale timeout) are
+operator territory; scheduling is Gondola's half.
+
+30.2 Budget and admission. A backend that declares
+`max_context` (§23) has a token budget (D1: config, never
+probed — Gondola cannot observe a router's KV pool and does
+not guess). Gondola tracks the sum of admitted-but-unfinished
+requests' estimated sizes against it. The estimate is the §26
+input estimate plus the §26.11a reserved output for the
+backend+model pair (`admissionEstimate`): one accounting, so
+scoring and admission can never disagree about a request's
+size — with a trusted prior the 34k cap reserves the prior,
+not the cap. A request that does not fit the currently-free
+budget queues inside Gondola and is admitted as in-flight
+work completes. Admission is a WHEN decision taken after
+routing's WHERE/WHAT is final, in every mode (D7): it is a
+proxy-path safety property, not a policy-mode feature. A
+backend with no declared budget is never queued — pass-through
+exactly as before this section. A fresh arrival never queues
+behind a wake: admitted at once when it fits, it takes the
+ordinary synchronous wake path; only a request that actually
+queued is gated on liveness when its turn comes, and it is
+never failed for its backend's death nor rerouted (§30.2.3 of
+the draft; implemented in `admissionController.acquire`).
+
+30.3 Oversize. A request whose estimate exceeds the whole
+budget is admitted alone when the backend is empty — the only
+state in which it can ever run (D2). It is never rejected and
+never truncated, and its admission is logged (`ADMIT-OVERSIZE`).
+While it runs, the backend is its alone.
+
+30.4 Priority. Priority orders admission only: it never
+interrupts a request already generating, never moves a
+request to another backend, and never substitutes a model.
+Classes, highest first: interactive, normal, background. Role
+defaults (D3): `brain` is interactive (the operator typing);
+`utility` and explicit named routes are normal; `coder` and
+`heavy` are background (the lane and the cron). An `X-Priority`
+header carrying `interactive`, `normal`, or `background`
+overrides the default; an unrecognised value is ignored and
+the default stands (the §27.4 precedent — a header a client
+got wrong must not become a routing failure). The header is
+consumed by Gondola and never forwarded upstream. Within a
+class, admission is FIFO by original enqueue time, and only
+the head of the queue is admitted — head-of-line blocking is
+what keeps the budget accounting and the class order the same
+fact. Starvation guard (D4): aging. A waiter's effective class
+rises one step per `queue_aging_sec` waited (top-level config,
+default 300; zero in the file selects the default, negative is
+a startup error), computed from the enqueue timestamp at
+admission time — no timers — while the FIFO tie-break always
+uses the original enqueue time, so an aged waiter can never
+leapfrog a request that was ahead of it in the class it joins.
+
+30.5 The queued wait. A queued request holds its client
+connection open with no Gondola-side timeout (D8): the wait
+is the feature (DESIGN.md invariant 3, the wake-wait
+precedent), and the client's own timeout and cancellation are
+the escape. Gondola invents no 503 for a wait its clients did
+not choose.
+
+30.6 Cancellation and honest labels. The proxy builds the
+upstream request with the client's context, so a generating
+request's cancellation already propagated; this section adds
+the queued half and the honest recording of both. A disconnect
+while queued removes the request from the queue immediately;
+it never held budget (the charge happens only at admission)
+and no upstream request is ever built for it. Outcomes are
+classified mechanically, by the client's context at the moment
+of the error, at every exit where the distinction is knowable:
+
+| Outcome | Log line | Activity record |
+|---|---|---|
+| Client cancelled while queued | `QUEUE-CANCEL` | route entry, status 499, Detail `client canceled while queued`, Ms = the wait; no response entry |
+| Client cancelled while generating | `ROUTE … CANCELED` | response entry (§27.9), Detail `client canceled while generating`; when the upstream call itself is aborted before headers, the route entry carries the label with status 499 |
+| Genuine backend connect failure, client context live | `CONNECT-FAIL` (unchanged) | route entry, status 502, Detail `backend connect failed` (unchanged) |
+
+499 is the de-facto client-closed-request code (nginx
+convention); the UI renders the Detail text, not the number.
+
+30.7 Visibility. The admission queue lives in the §15.6
+in-flight registry — no second registry (D5: Part C shipped
+first, as v0.15.1; this section extends what it finds). Each
+registry entry for a budgeted backend carries `est_tokens`
+(the §30.2 admission estimate), `queue_position` (1-based, in
+admission order; 0 once admitted), `priority_class` (the
+declared class), and `effective_class` (reported only when
+aging has promoted the entry past its declared class). A
+queued state in the registry now has a real referent: held by
+admission, at a known position, in a known class, at a known
+size.
+
+30.8 Pass-through. Admission never changes the backend, the
+model, or a single byte of the request (§30.6 of the draft):
+a named-model or pinned request emerges from the queue
+exactly as Resolve decided it, proven by test with model and
+body byte-identical after queueing. Priority and queueing
+change WHEN a request starts on its own backend, never WHAT
+serves it.
+
+30.9 Tests. Budget accounting from the real estimator path
+(including the no-history 512 fallback and the cap-as-ceiling
+prior case); priority ordering across classes with FIFO
+preserved inside each; header override in both directions and
+the garbage-header fallback; the aging guard, including that
+an aged waiter never overtakes an earlier same-class arrival;
+queued-cancel removal and its 499 record (no budget held, no
+response entry, no backend contact); oversize-alone admission;
+the wake gate; named-model pass-through under queueing;
+label classification (cancellation in flight and mid-stream
+versus a genuine transport failure with a live client); and
+unchanged completion labels. The admission, priority, and
+label suites pass repeatedly under `-race`.

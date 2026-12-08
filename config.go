@@ -214,6 +214,10 @@ const (
 	// ring's last completed response must be, in minutes, for an
 	// openai-dialect backend to be credited with residency.
 	defaultResidencyCreditMinutes = 60
+
+	// Queue aging (section 30.2): the wait after which a queued
+	// request's effective priority class rises one step.
+	defaultQueueAgingSec = 300
 )
 
 // withDefaults returns the policy with every zero field replaced by
@@ -292,7 +296,12 @@ type Config struct {
 	Roles       map[string]RoleTarget `yaml:"roles"`
 	DefaultMode string                `yaml:"default_mode"`
 	Modes       map[string]ModeCfg    `yaml:"modes"`
-	Server      struct {
+	// QueueAgingSec is the section 30.2 aging step, in seconds: a
+	// queued request's effective priority class rises one step per
+	// interval waited. Zero means the documented default (300);
+	// negative is a startup error.
+	QueueAgingSec int `yaml:"queue_aging_sec" json:"queue_aging_sec,omitempty"`
+	Server        struct {
 		Listen      string `yaml:"listen"`
 		StateFile   string `yaml:"state_file"`
 		WakeTimeout string `yaml:"wake_timeout"`
@@ -343,9 +352,21 @@ func parseConfig(raw []byte) (*Config, error) {
 	return &c, nil
 }
 
+// queueAging returns the section 30.2 aging step with the
+// documented default applied when the field is zero or omitted.
+func (c *Config) queueAging() time.Duration {
+	if c.QueueAgingSec == 0 {
+		return defaultQueueAgingSec * time.Second
+	}
+	return time.Duration(c.QueueAgingSec) * time.Second
+}
+
 func (c *Config) validate() error {
 	if len(c.Backends) == 0 {
 		return fmt.Errorf("config: at least one backend is required")
+	}
+	if c.QueueAgingSec < 0 {
+		return fmt.Errorf("config: queue_aging_sec must not be negative")
 	}
 	for name, b := range c.Backends {
 		if b.URL == "" {
