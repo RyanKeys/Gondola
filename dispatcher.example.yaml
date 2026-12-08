@@ -19,6 +19,13 @@ backends:
     # Router backends only; warming follows the current mode
     # and never wakes a sleeping machine.
     warm: [qwen3-8b]
+    # Admission control (section 30): max_context is the
+    # backend's token budget. Gondola tracks admitted requests'
+    # estimated sizes against it and queues what does not fit
+    # instead of passing it through to be killed by the
+    # backend's context pool. Omit it and the backend is never
+    # queued — pass-through exactly as before section 30.
+    max_context: 65536
   secondary:
     url: http://192.168.1.20:8080
     dialect: openai
@@ -100,6 +107,12 @@ modes:
     default: secondary
     wake: true
     ttl: 8h
+
+# Queue aging (section 30): a queued request's effective
+# priority class rises one step per this many seconds waited —
+# the starvation guard for background traffic. Zero or omitted
+# selects the default of 300.
+queue_aging_sec: 300
 
 server:
   listen: 0.0.0.0:11435

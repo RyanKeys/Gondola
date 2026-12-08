@@ -17,6 +17,57 @@ All notable changes to gondola are recorded here. The format follows
   and is documented as a mix-in alternative, no longer the
   presented default. Docs only — no code or behaviour change.
 
+## [0.16.0] — 2026-12-07
+
+### Added
+
+- **Admission control and queue priority** (SPEC §30): a backend
+  that declares `max_context` now has a token budget, and Gondola
+  schedules against it instead of passing every request through
+  to be killed by the backend's context pool — the 2026-12-07
+  incident, where a 24k-token brain turn and a 42k-token coder
+  turn were admitted together against a 65,536-token pool and
+  both died mid-flight. A request's estimated size reuses the §26
+  estimator plus the §26.11a measured output prior (the cap is a
+  ceiling, never the reservation), so scoring and admission can
+  never disagree about how big a request is. A request that does
+  not fit the free budget waits in Gondola's queue and is admitted
+  as in-flight work completes; a request larger than the whole
+  budget is admitted alone when the backend empties — never
+  rejected, never truncated. Backends without `max_context` are
+  untouched, in every mode.
+- **Queue priority** (§30): queued requests carry a class —
+  `brain` interactive, `utility` and explicit named routes
+  normal, `coder`/`heavy` background — overridable per request
+  with the `X-Priority` header (consumed by Gondola, never
+  forwarded upstream), with aging as the starvation guard: a
+  waiter's effective class rises one step per `queue_aging_sec`
+  waited (new top-level config field, default 300). Priority
+  orders admission only; nothing preempts a generating request,
+  moves a request to another backend, or substitutes a model. A
+  queued request holds its client connection with no Gondola-side
+  timeout; the client's own cancellation removes it from the
+  queue at once. The in-flight registry (`GET /admin/now`, §15.6)
+  entries gain `est_tokens`, `queue_position`, `priority_class`,
+  and `effective_class`, so a waiting request's size, position,
+  and class are visible while it waits.
+
+### Fixed
+
+- **Honest cancellation labels** (§30): a client that gives up
+  waiting is no longer recorded as a backend failure. A
+  cancellation while queued is a 499 route entry labelled
+  `client canceled while queued` (its Ms is the wait, and it
+  produces no response entry); a cancellation while generating is
+  labelled `client canceled while generating` on its response
+  entry (and on the route entry when the upstream call itself is
+  aborted); and 502 `backend connect failed` is now recorded
+  only for a genuine backend connection failure with the client
+  still present. New tests cover the queued 499 record, both
+  generating-cancellation paths, the preserved genuine 502, and
+  unchanged completion labels; the admission, priority, and
+  label suites pass repeatedly under `-race`.
+
 ## [0.15.1] — 2026-12-07
 
 ### Added

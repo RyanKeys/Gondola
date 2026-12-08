@@ -10,7 +10,13 @@ import (
 	"time"
 )
 
-const version = "0.15.1"
+const version = "0.16.0"
+
+// statusClientClosedRequest is 499, the de-facto client-closed-
+// request code (nginx convention): the status recorded when the
+// client cancelled and the backend is not at fault (section
+// 30.4). net/http has no constant for it.
+const statusClientClosedRequest = 499
 
 // Dispatcher is the running proxy.
 type Dispatcher struct {
@@ -23,13 +29,14 @@ type Dispatcher struct {
 	cfgPath  string                 // config file on disk, for the web UI editor (section 15)
 	inflight *inflightCounter       // routed-but-unfinished requests per backend (section 26)
 	now      *inflightRegistry      // in-flight snapshot for /admin/now (status spec Part C)
+	admit    *admissionController   // per-backend token-budget admission queues (section 30)
 	sigCache signalCache            // shadow signal snapshots (section 26)
 	serving  *servingTracker        // llama.cpp router serving state (section 28)
 	warm     *warmer                // warm residency loop state (section 24)
 }
 
 func NewDispatcher(cfg *Config) *Dispatcher {
-	return &Dispatcher{
+	d := &Dispatcher{
 		cfg:      cfg,
 		modes:    NewModeManager(cfg, NewStateStore(cfg.Server.StateFile)),
 		waker:    newWaker(),
@@ -41,6 +48,8 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 		serving:  newServingTracker(cfg),
 		warm:     newWarmer(cfg),
 	}
+	d.admit = newAdmissionController(cfg, d.inflight, d.now)
+	return d
 }
 
 func (d *Dispatcher) logf(format string, args ...any) {
@@ -316,19 +325,66 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		}
 		d.shadowLog(entryID, modeName, shadowReq)
 	}
-	d.inflight.inc(dec.Backend)
-	defer d.inflight.dec(dec.Backend)
 	// The in-flight registry (status spec Part C): the request is
 	// queued from here — wake, swap, and connect all happen inside
 	// that window — generating from the first response byte (the
 	// copy loop below), and gone when this handler returns, on
 	// completion or client disconnect alike. Observation only.
+	// Admission (section 30.1): on a backend with a declared
+	// budget, the request is counted — in the section 26 counts
+	// and in the admission token sum — when it is ADMITTED, not
+	// when it is received; until then it waits in the admission
+	// queue, visible here as a queued registry entry carrying its
+	// position. Backends without a budget skip the queue entirely
+	// and are counted at once, exactly as before section 30.
+	estSize := 0
+	budgeted := d.admit.budget(dec.Backend) > 0
+	if budgeted {
+		estSize = d.admissionEstimate(mode, dec.Backend, dec.ServedModel, inTok, outCap)
+	}
+	// Priority (section 30.2): the request's queue class — role
+	// default or X-Priority override — resolved here, from the
+	// role the caller named (or the section 27 class), before any
+	// rewrite. It orders admission only; it is recorded in the
+	// registry entry so a waiting request's class is visible.
+	prioClass := requestPriorityClass(d.cfg, r, routeModel, cls)
 	nowID := d.now.add(inflightEntry{
 		Requested: model, Role: shadowRole, Served: dec.ServedModel,
 		Backend: dec.Backend, Path: path, Mode: modeName,
-		InTok: inTok, OutCap: outCap,
+		InTok: inTok, OutCap: outCap, EstTokens: estSize,
+		Class: prioClass.String(),
 	})
 	defer d.now.remove(nowID)
+	if budgeted {
+		mayWake := mode.Wake && d.cfg.Backends[dec.Backend].MAC != ""
+		probe := &http.Client{Timeout: 2 * time.Second}
+		oversize, aerr := d.admit.acquire(r.Context(), dec.Backend, estSize, prioClass, mayWake, func() bool {
+			return reachable(probe, d.cfg.Backends[dec.Backend])
+		}, nowID)
+		if aerr != nil {
+			// Client cancelled while queued (sections 30.3
+			// and 30.4): the request was never counted,
+			// never proxied, and holds nothing — and the
+			// record says exactly that: a 499 route entry
+			// whose Ms is the wait, and no response entry,
+			// because there was no response. The client is
+			// gone; there is nothing to write back to.
+			waitMs := time.Since(t0).Milliseconds()
+			d.logf("QUEUE-CANCEL backend=%s model=%s wait_ms=%d", dec.Backend, model, waitMs)
+			entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: statusClientClosedRequest, Rewritten: dec.Rewritten, Ms: waitMs, Detail: "client canceled while queued", Input: preview})
+			recordVerdict(entryID)
+			return
+		}
+		if oversize {
+			d.logf("ADMIT-OVERSIZE backend=%s est_tokens=%d budget=%d", dec.Backend, estSize, d.admit.budget(dec.Backend))
+		}
+		d.inflight.inc(dec.Backend)
+		defer d.inflight.dec(dec.Backend)
+		defer d.admit.release(dec.Backend, estSize)
+	} else {
+		d.inflight.inc(dec.Backend)
+		defer d.inflight.dec(dec.Backend)
+	}
 	// Warm residency's traffic guard (section 24.7) watches real
 	// routed work per backend; the completion note in finish()
 	// below refreshes the mark when the work actually ends.
@@ -391,7 +447,10 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	}
 	for k, vs := range r.Header {
 		lk := strings.ToLower(k)
-		if lk == "host" || lk == "content-length" || lk == "x-backend" {
+		// X-Backend and X-Priority are gondola's own signals
+		// (sections 6 and 30.2): consumed here, never forwarded
+		// upstream.
+		if lk == "host" || lk == "content-length" || lk == "x-backend" || lk == "x-priority" {
 			continue
 		}
 		for _, v := range vs {
@@ -406,6 +465,19 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	upReq.ContentLength = int64(len(raw))
 	resp, err := d.client.Do(upReq)
 	if err != nil {
+		if r.Context().Err() != nil {
+			// Client cancelled while generating (section
+			// 30.4): the upstream request died because the
+			// client's context did, not because the backend
+			// failed. The mechanical test is the client's
+			// context at the moment of the error. Record
+			// the cancellation under its own label; the
+			// client is gone, so nothing is written back.
+			d.logf("ROUTE mode=%s model=%s -> %s CANCELED %v", modeName, model, dec.Backend, err)
+			entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: statusClientClosedRequest, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "client canceled while generating", Input: preview})
+			recordVerdict(entryID)
+			return
+		}
 		d.logf("ROUTE mode=%s model=%s -> %s CONNECT-FAIL %v", modeName, model, dec.Backend, err)
 		entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "backend connect failed", Input: preview})
 		recordVerdict(entryID)
@@ -429,6 +501,16 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	chunks := 0
 	finish := func() {
 		totalMs := time.Since(t0).Milliseconds()
+		if r.Context().Err() != nil {
+			// Client cancelled while generating (section
+			// 30.4): the stream ended because the client
+			// left, not because the backend failed. The
+			// response entry carries the cancellation
+			// label instead of a completion summary; the
+			// route entry keeps the backend's real status.
+			routeEntry.Detail = "client canceled while generating"
+			d.logf("ROUTE mode=%s model=%s -> %s CANCELED", modeName, model, dec.Backend)
+		}
 		tp := observeThroughput(path, tail.Bytes(), totalMs, firstByteMs)
 		d.activity.complete(entryID, totalMs, tp)
 		d.activity.addResponse(routeEntry, totalMs, tp, chunks)

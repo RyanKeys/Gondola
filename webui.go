@@ -97,13 +97,21 @@ func (a *activityLog) complete(id uint64, totalMs int64, tp throughput) {
 // and the observed token counters, or the chunk count when the
 // backend reported no usage.
 func (a *activityLog) addResponse(route activityEntry, totalMs int64, tp throughput, chunks int) uint64 {
+	// A Detail already on the route entry wins over the computed
+	// completion summary: it is the section 30.4 cancellation
+	// label, set by the proxy when the stream ended because the
+	// client left.
+	detail := route.Detail
+	if detail == "" {
+		detail = responseDetail(tp, chunks)
+	}
 	e := activityEntry{
 		Kind: "response", Mode: route.Mode, Requested: route.Requested,
 		Served: route.Served, Backend: route.Backend, Path: route.Path,
 		Status: route.Status, Rewritten: route.Rewritten, Ms: totalMs,
 		EvalCount: tp.evalCount, PromptEvalCount: tp.promptEvalCount,
 		TPS: tp.tps, TPSApprox: tp.approx, Chunks: chunks,
-		Detail: responseDetail(tp, chunks),
+		Detail: detail,
 	}
 	return a.add(e)
 }
