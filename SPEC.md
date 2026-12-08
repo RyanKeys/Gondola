@@ -1802,3 +1802,160 @@ label classification (cancellation in flight and mid-stream
 versus a genuine transport failure with a live client); and
 unchanged completion labels. The admission, priority, and
 label suites pass repeatedly under `-race`.
+
+## 31. Background output bounds (specified and built 2026-12-07)
+
+Approved by Ryan 2026-12-07 with the draft's nine decisions
+(D1–D9) resolved as recommended: the background cap defaults
+to 2,048 tokens (D1) and binds clients who set a higher cap,
+not only those who set none (D2); the abort threshold is 60s
+(D3) and the backstop is on by default (D4); the config scope
+is a global cap plus per-role overrides (D5); utility stays
+normal class and unclamped (D6); long-form exceptions are
+operator-granted per-role overrides only (D7); the aborted
+client's shape is an honest 499 under its own label (D9).
+Ships in v0.17.0.
+
+31.1 Problem. §30 fixed who starts and in what order, but
+nothing bounded how long a background generation may run.
+Evidence, 2026-12-07 evening: one background generation on
+Anton reached 10,559 tokens at ~31.5 tok/s (≈5.6 minutes,
+still running when observed) — a lane report session — and
+successive long background generations (1,700–10,500 tokens)
+monopolised the single slot all evening. Behind one of them
+an interactive brain request queued, hit its client's 300s
+stale timeout, and died. The cause chain: Hermes has no
+main-turn output-cap knob, lane briefs never ask for brevity,
+clients often send no cap at all — and Gondola passed
+`max_tokens` through untouched, so the backend generated
+until EOS or the context wall. Gondola is the only component
+that knows a request's class before commitment; bounding
+background output is its half.
+
+31.2 The clamp. A request whose resolved §30 class is
+background — the declared class from `requestPriorityClass`,
+never the aged effective class — has its output cap rewritten
+before estimation and proxying: the effective cap is the
+per-role override when `background_output_caps` names the
+request's role, else the global `background_output_cap`
+(default 2048; a role value of 0 exempts the role). A client
+cap above the effective cap is lowered to it; no cap has the
+cap inserted; a cap at or below stands untouched — the clamp
+is a ceiling, never a floor. The fields rewritten are the
+dialect's own (`max_tokens`, `max_completion_tokens`,
+`options.num_predict`), on generation paths only
+(`/v1/chat/completions`, `/api/chat`, `/api/generate`).
+Interactive and normal requests are never clamped, and an
+`X-Priority` header exempts or subjects a request exactly as
+it reclasses it for the queue: one class resolution, read by
+the clamp, the queue, and the registry alike. Clamp before
+estimate is load-bearing: the §30 admission charge and the
+§26 score are computed from the clamped body, so a background
+request never reserves the cap its client fantasised about.
+A clamped generation ends at `finish_reason: "length"`,
+indistinguishable from one whose client set the cap itself;
+it is a completion — its charge releases as any completion's
+does, and its measured eval_count enters the §26.11a prior
+window like any other (background priors honestly drift
+toward the cap). Every fire is logged
+(`CLAMP backend=... cap=... client_cap=...`, with
+`client_cap=0` recording an insertion) and the registry entry
+carries `clamped`.
+
+31.3 Preempt-by-abort. The clamp bounds generation, not
+prefill (a 50,880-token prompt costs ~240s before its first
+token), so one narrow exception amends §30's "priority never
+interrupts a generation in flight": when an interactive
+request has waited in a budgeted backend's admission queue
+beyond `abort_wait_sec` (default 60; also the per-backend
+cooldown), and the work blocking it is a background
+generation, Gondola aborts that one generation. Every
+admitted request's upstream context is a child of its
+client's context with a Gondola-held cancel, registered
+against the request's registry id for exactly its admitted
+lifetime; an abort is Gondola calling that cancel — from the
+backend's point of view an ordinary client disconnect, which
+is the mechanism llama.cpp already honours. Selection is
+deterministic: candidates are the backend's in-flight
+generations (prefill included) whose declared class is
+background; a candidate qualifies only if freeing its
+admitted estimate would make the waiter admittable, walking
+the queue in admission order; among qualifying candidates
+the longest-running (earliest admission, ties by lowest
+registry id) is aborted. Guardrails: at most one abort per
+interactive wait; the per-backend cooldown; interactive and
+normal generations are never candidates, at any threshold,
+ever; only a declared-interactive waiter can trigger one,
+and only while it is still queued with its client connected.
+The evaluation runs from the waiter's own queue loop on its
+existing probe rhythm — no new goroutine, no tighter polling.
+On an unbudgeted backend there is no queue and no waiter, and
+the backstop does not exist there (§30's doctrine: no
+declared budget, no scheduling). There is no "off" encoding
+for the threshold: zero selects the default, and a threshold
+beyond any plausible wait disables the backstop in practice.
+
+31.4 The aborted client's outcome. Gondola ended the
+request, not its client, so §30's context test does not
+classify it and the outcome is explicit: if nothing has been
+written, the client receives HTTP 499 with
+`{"error": "generation aborted for interactive priority"}`;
+if streaming has begun, the stream terminates without the
+terminal chunk — no invented finish. The route entry records
+status 499, Detail `aborted for interactive priority`, Ms the
+admission-to-abort span; no §27.9 response entry is created,
+so the killed generation's partial token count never enters
+the output priors. The admission charge releases by the
+ordinary deferred path as the upstream error unwinds, which
+is what admits the waiting interactive request. One abort
+leaves two records, cross-referenced by backend and time: the
+`ABORT backend=... model=... waited_ms=... aborted_model=...
+aborted_ms=...` log line on the waiter's behalf, and the
+aborted request's own route entry.
+
+31.5 Pass-through. The clamp modifies a request parameter,
+never the model (invariant 1 governs model resolution, and
+§31 changes none of it): the model named is the model served,
+the backend chosen is the backend routed, the prompt bytes
+are untouched, and the one rewritten field is logged, as
+invariant 1 requires of every rewrite. Interactive and normal
+requests are forwarded byte-identical, including requests
+that omit `max_tokens` entirely. The abort changes no byte
+of any request; it ends one background request early, loudly,
+under its own label, in favour of a waiting one — and the
+interactive request that benefits is itself proxied
+byte-identical. Tests prove the guarantee: a table-driven
+body diff showing exactly one field differing when the clamp
+fires, byte-identity for interactive/normal/pinned/raised
+requests and for non-generation paths, and the no-silent-
+clamp assertion (every fire produces its log line and
+registry marking).
+
+31.6 Config. Top-level fields, zero/omitted = the documented
+default, negative = a startup error, all round-tripped
+through `/admin/settings` alongside the `Config` fields:
+`background_output_cap` (2048), `background_output_caps`
+(per-role overrides; 0 exempts the role; undefined roles are
+a startup error), `abort_wait_sec` (60). Per-backend caps
+are deliberately not offered (D5): the harm bounded is time
+holding a slot, and the backends' speeds differ by less than
+the cap's slack. The same change carries `queue_aging_sec`
+into the settings document: it lived in `Config` but not in
+`settingsDoc`, so a console save silently dropped it.
+
+31.7 Tests. Clamp arithmetic across both dialects' cap
+fields and the no-cap insertion; class scope (never clamped:
+role-default, classified, pinned, and header-raised
+interactive/normal; clamped: a header-lowered brain request);
+order of operations (the admission estimate and the registry
+`OutCap` carry the clamped cap); role overrides and the
+0-exemption; the pass-through body-diff and byte-identity
+suite; abort selection (longest-running; no abort when the
+blocking work is interactive/normal or the release would not
+unblock); the guardrails (one per wait, the cooldown and its
+expiry, a departed waiter authorising nothing); the abort
+record (499 and its label before headers and mid-stream, the
+truncated stream, no response entry, no prior pollution, the
+charge fully released); clamp and abort composed; and the
+config validation and settings round-trips. The clamp and
+abort suites pass repeatedly under `-race`.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,7 +11,7 @@ import (
 	"time"
 )
 
-const version = "0.16.0"
+const version = "0.17.0"
 
 // statusClientClosedRequest is 499, the de-facto client-closed-
 // request code (nginx convention): the status recorded when the
@@ -49,6 +50,7 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 		warm:     newWarmer(cfg),
 	}
 	d.admit = newAdmissionController(cfg, d.inflight, d.now)
+	d.admit.logf = d.logf
 	return d
 }
 
@@ -264,11 +266,39 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	inTok, outCap := estimateRequestTokens(raw)
 	shadowRole := ""
 	if _, isRole := d.cfg.Roles[routeModel]; isRole {
 		shadowRole = routeModel
 	}
+	// Priority (section 30.2): the request's queue class — role
+	// default or X-Priority override — resolved here, from the
+	// role the caller named (or the section 27 class), before any
+	// rewrite. It orders admission only; it is recorded in the
+	// registry entry so a waiting request's class is visible.
+	prioClass := requestPriorityClass(d.cfg, r, routeModel, cls)
+	// Background output clamp (section 31.1): a background-class
+	// request's output cap is bounded here — after the route and
+	// the class are resolved, before estimation — so the section
+	// 26 scorer, the section 30 admission charge, and the
+	// registry all price the request as clamped, never the cap
+	// its client fantasised about. The rewrite touches the cap
+	// fields only (clamp.go); the model, the backend, and the
+	// prompt bytes are untouched, and the fire is logged below
+	// once the route is final.
+	clampFired := false
+	clampCap, clampClientCap := 0, 0
+	if prioClass == classBackground && isGenerationPath(path) {
+		capRole := shadowRole
+		if capRole == "" && cls != nil {
+			capRole = cls.Class
+		}
+		if cap, exempt := d.cfg.backgroundCapFor(capRole); !exempt {
+			var out clampOutcome
+			raw, out = applyBackgroundClamp(raw, path, cap)
+			clampFired, clampCap, clampClientCap = out.fired, out.cap, out.clientCap
+		}
+	}
+	inTok, outCap := estimateRequestTokens(raw)
 	// Live auto steering (section 26.10): when the CURRENT mode
 	// declares `policy: auto` and no X-Backend pin orders the route,
 	// the policy's scorer — evaluated here, on the request path,
@@ -342,19 +372,20 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	if budgeted {
 		estSize = d.admissionEstimate(mode, dec.Backend, dec.ServedModel, inTok, outCap)
 	}
-	// Priority (section 30.2): the request's queue class — role
-	// default or X-Priority override — resolved here, from the
-	// role the caller named (or the section 27 class), before any
-	// rewrite. It orders admission only; it is recorded in the
-	// registry entry so a waiting request's class is visible.
-	prioClass := requestPriorityClass(d.cfg, r, routeModel, cls)
+	if clampFired {
+		d.logf("CLAMP backend=%s model=%s class=background cap=%d client_cap=%d", dec.Backend, model, clampCap, clampClientCap)
+	}
 	nowID := d.now.add(inflightEntry{
 		Requested: model, Role: shadowRole, Served: dec.ServedModel,
 		Backend: dec.Backend, Path: path, Mode: modeName,
 		InTok: inTok, OutCap: outCap, EstTokens: estSize,
-		Class: prioClass.String(),
+		Class: prioClass.String(), Clamped: clampFired,
 	})
 	defer d.now.remove(nowID)
+	// The upstream call's context: the client's own, until
+	// admission on a budgeted backend replaces it with the
+	// section 31.2 child context below.
+	proxyCtx := r.Context()
 	if budgeted {
 		mayWake := mode.Wake && d.cfg.Backends[dec.Backend].MAC != ""
 		probe := &http.Client{Timeout: 2 * time.Second}
@@ -381,6 +412,19 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		d.inflight.inc(dec.Backend)
 		defer d.inflight.dec(dec.Backend)
 		defer d.admit.release(dec.Backend, estSize)
+		// Preempt-by-abort plumbing (section 31.2): the admitted
+		// request's upstream context is a child of the client's,
+		// with a Gondola-held cancel, registered against the
+		// registry id for exactly the admitted lifetime — so the
+		// admission controller can end this one generation, and
+		// no other, if an interactive waiter crosses the abort
+		// threshold behind it. Client cancellation still
+		// propagates through the child, unchanged.
+		upCtx, upCancel := context.WithCancel(r.Context())
+		defer upCancel()
+		d.admit.registerGen(nowID, dec.Backend, estSize, prioClass, dec.ServedModel, upCancel)
+		defer d.admit.unregisterGen(nowID)
+		proxyCtx = upCtx
 	} else {
 		d.inflight.inc(dec.Backend)
 		defer d.inflight.dec(dec.Backend)
@@ -440,7 +484,7 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		return
 	}
 	base := strings.TrimRight(d.cfg.Backends[dec.Backend].URL, "/")
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, base+path, bytes.NewReader(raw))
+	upReq, err := http.NewRequestWithContext(proxyCtx, r.Method, base+path, bytes.NewReader(raw))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -465,6 +509,20 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	upReq.ContentLength = int64(len(raw))
 	resp, err := d.client.Do(upReq)
 	if err != nil {
+		if ms, aborted := d.admit.genAbort(nowID); aborted && r.Context().Err() == nil {
+			// Preempt-by-abort (section 31.2): Gondola ended
+			// this generation before a byte was written, in
+			// favour of an interactive waiter. The client is
+			// still here — Gondola ended the request, not the
+			// client — so the section 30.4 context test does
+			// not classify it, and the answer is explicit:
+			// 499 and the abort label, in the body and in the
+			// record alike, with no response entry.
+			entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: statusClientClosedRequest, Rewritten: dec.Rewritten, Ms: ms, Detail: "aborted for interactive priority", Input: preview})
+			recordVerdict(entryID)
+			writeJSON(w, statusClientClosedRequest, map[string]any{"error": "generation aborted for interactive priority"})
+			return
+		}
 		if r.Context().Err() != nil {
 			// Client cancelled while generating (section
 			// 30.4): the upstream request died because the
@@ -499,8 +557,24 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	tail := &tailBuf{max: 64 * 1024}
 	firstByteMs := int64(-1)
 	chunks := 0
-	finish := func() {
+	finish := func(streamErr error) {
 		totalMs := time.Since(t0).Milliseconds()
+		if ms, aborted := d.admit.genAbort(nowID); aborted && streamErr != io.EOF && r.Context().Err() == nil {
+			// Preempt-by-abort (section 31.2): Gondola ended
+			// this generation mid-stream. What the client
+			// already received simply stops — no terminal
+			// chunk, no invented finish — and the route entry
+			// records the abort under its own label, its Ms
+			// the admission-to-abort span. No response entry
+			// is created: there was no response, and the
+			// partial token count must not enter the section
+			// 26.11a output priors. (A stream that reached
+			// EOF genuinely completed, abort flag or not, and
+			// takes the ordinary path below.)
+			d.activity.markAborted(entryID, ms)
+			d.warm.noteTraffic(routeEntry.Backend, routeEntry.Served, time.Now())
+			return
+		}
 		if r.Context().Err() != nil {
 			// Client cancelled while generating (section
 			// 30.4): the stream ended because the client
@@ -542,7 +616,7 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				finish()
+				finish(werr)
 				return
 			}
 			chunks++
@@ -556,7 +630,7 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 			}
 		}
 		if rerr != nil {
-			finish()
+			finish(rerr)
 			return
 		}
 	}

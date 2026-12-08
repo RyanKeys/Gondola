@@ -114,6 +114,27 @@ modes:
 # selects the default of 300.
 queue_aging_sec: 300
 
+# Background output bounds (section 31): a background-class
+# request's output cap is clamped to this ceiling — a higher
+# client cap is lowered, a missing cap is inserted. Zero or
+# omitted selects the default of 2048 (~60s of generation on
+# the light backend). Interactive and normal requests are
+# never clamped.
+background_output_cap: 2048
+# Per-role overrides of the ceiling for background-class
+# requests routed as that role. A role value of 0 exempts the
+# role entirely. Overrides are the operator's grant; no client
+# signal raises a cap.
+background_output_caps:
+  coder: 4096
+# Preempt-by-abort (section 31): an interactive request queued
+# behind background work longer than this authorises Gondola
+# to abort the one background generation whose release would
+# admit it. Zero or omitted selects the default of 60. There
+# is no "off" value — a threshold beyond any plausible wait
+# disables the backstop in practice.
+abort_wait_sec: 60
+
 server:
   listen: 0.0.0.0:11435
   state_file: /data/mode.json

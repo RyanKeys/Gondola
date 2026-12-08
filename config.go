@@ -218,6 +218,20 @@ const (
 	// Queue aging (section 30.2): the wait after which a queued
 	// request's effective priority class rises one step.
 	defaultQueueAgingSec = 300
+
+	// Background output cap (section 31.1): the global ceiling
+	// on a background-class request's output, in tokens — about
+	// a minute of generation on the light backend, so a clamped
+	// background generation's worst-case hold is bounded.
+	defaultBackgroundOutputCap = 2048
+
+	// Abort wait (section 31.2): the interactive queue wait, in
+	// seconds, beyond which Gondola aborts one blocking
+	// background generation. The per-backend abort cooldown is
+	// the same span. There is deliberately no zero-means-off
+	// encoding: a threshold beyond any plausible wait disables
+	// the backstop in practice (section 31.2, decision D4).
+	defaultAbortWaitSec = 60
 )
 
 // withDefaults returns the policy with every zero field replaced by
@@ -301,7 +315,28 @@ type Config struct {
 	// interval waited. Zero means the documented default (300);
 	// negative is a startup error.
 	QueueAgingSec int `yaml:"queue_aging_sec" json:"queue_aging_sec,omitempty"`
-	Server        struct {
+	// BackgroundOutputCap is the section 31.1 global ceiling on a
+	// background-class request's output, in tokens. Zero means
+	// the documented default (2048); negative is a startup error.
+	BackgroundOutputCap int `yaml:"background_output_cap" json:"background_output_cap,omitempty"`
+	// BackgroundOutputCaps is the section 31.1 per-role override
+	// table: a role's entry replaces the global cap for that
+	// role's background-class requests, and a role value of 0
+	// exempts the role — its background requests are never
+	// clamped. Overrides are the operator's grant, made here in
+	// config; no client signal raises a cap. Negative values and
+	// undefined roles are startup errors.
+	BackgroundOutputCaps map[string]int `yaml:"background_output_caps" json:"background_output_caps,omitempty"`
+	// AbortWaitSec is the section 31.2 preempt-by-abort
+	// threshold, in seconds: an interactive request queued
+	// behind background work for longer than this authorises
+	// Gondola to abort the one background generation whose
+	// release would admit it. Zero means the documented
+	// default (60); negative is a startup error. There is no
+	// "off" value — a threshold beyond any plausible wait is
+	// the disable path (decision D4).
+	AbortWaitSec int `yaml:"abort_wait_sec" json:"abort_wait_sec,omitempty"`
+	Server       struct {
 		Listen      string `yaml:"listen"`
 		StateFile   string `yaml:"state_file"`
 		WakeTimeout string `yaml:"wake_timeout"`
@@ -361,12 +396,64 @@ func (c *Config) queueAging() time.Duration {
 	return time.Duration(c.QueueAgingSec) * time.Second
 }
 
+// backgroundOutputCap returns the section 31.1 global background
+// output ceiling with the documented default applied when the
+// field is zero or omitted.
+func (c *Config) backgroundOutputCap() int {
+	if c.BackgroundOutputCap == 0 {
+		return defaultBackgroundOutputCap
+	}
+	return c.BackgroundOutputCap
+}
+
+// abortWait returns the section 31.2 preempt-by-abort threshold
+// with the documented default applied when the field is zero or
+// omitted. The per-backend abort cooldown is the same span.
+func (c *Config) abortWait() time.Duration {
+	if c.AbortWaitSec == 0 {
+		return defaultAbortWaitSec * time.Second
+	}
+	return time.Duration(c.AbortWaitSec) * time.Second
+}
+
+// backgroundCapFor returns the effective section 31.1 cap for a
+// background-class request routed as the given role ("" when the
+// request carries no role): the per-role override when the table
+// names the role, else the global cap. The second return reports
+// exemption — a role override of 0 means the operator exempted
+// that role, and its background requests are never clamped.
+func (c *Config) backgroundCapFor(role string) (cap int, exempt bool) {
+	if role != "" {
+		if v, ok := c.BackgroundOutputCaps[role]; ok {
+			if v == 0 {
+				return 0, true
+			}
+			return v, false
+		}
+	}
+	return c.backgroundOutputCap(), false
+}
+
 func (c *Config) validate() error {
 	if len(c.Backends) == 0 {
 		return fmt.Errorf("config: at least one backend is required")
 	}
 	if c.QueueAgingSec < 0 {
 		return fmt.Errorf("config: queue_aging_sec must not be negative")
+	}
+	if c.BackgroundOutputCap < 0 {
+		return fmt.Errorf("config: background_output_cap must not be negative")
+	}
+	if c.AbortWaitSec < 0 {
+		return fmt.Errorf("config: abort_wait_sec must not be negative")
+	}
+	for role, cap := range c.BackgroundOutputCaps {
+		if cap < 0 {
+			return fmt.Errorf("config: background_output_caps role %q must not be negative", role)
+		}
+		if _, ok := c.Roles[role]; !ok {
+			return fmt.Errorf("config: background_output_caps names undefined role %q", role)
+		}
 	}
 	for name, b := range c.Backends {
 		if b.URL == "" {

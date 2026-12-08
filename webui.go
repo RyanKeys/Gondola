@@ -89,6 +89,25 @@ func (a *activityLog) complete(id uint64, totalMs int64, tp throughput) {
 	}
 }
 
+// markAborted rewrites a route entry as a section 31.2 abort:
+// status 499, the abort Detail, and Ms set to the admission-to-
+// abort span the admission controller recorded. No response
+// entry is ever paired with an aborted route entry — there was
+// no response — so the aborted generation's partial token count
+// never enters the section 26.11a output priors.
+func (a *activityLog) markAborted(id uint64, ms int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := range a.entries {
+		if a.entries[i].id == id {
+			a.entries[i].Status = statusClientClosedRequest
+			a.entries[i].Detail = "aborted for interactive priority"
+			a.entries[i].Ms = ms
+			return
+		}
+	}
+}
+
 // addResponse records the response-completion entry (section
 // 27.9): the receipt that closes the loop the route entry opens.
 // It is added after the response has finished streaming back, off
