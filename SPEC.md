@@ -1226,3 +1226,229 @@ delay or alter the response — and the route entry's own
 finalisation (section 20) is unchanged. In the console it is
 the receipt that closes the loop the route line opens: the
 measured outcome beside the section 26 estimate.
+
+## 28. Serving parameters — gondola-managed llama.cpp router settings (specified and built 2026-12-03)
+
+Approved by Ryan 2026-12-03 with the draft's three open questions
+resolved as recommended: (1) apply is explicit-only, never a side
+effect of saving settings; (2) `expected_min_ctx` is per-backend;
+(3) Anton's engine agent gains the `/preset` endpoint (28.11).
+Ships in v0.14.0.
+
+28.1 Problem. Both production backends are llama.cpp routers.
+The parameters that decide whether serving actually works —
+context size, CPU-MoE split, KV cache type, GPU layers — are
+spawn-time settings set outside gondola: on Anton by a hand-kept
+presets.ini, on Jarvis by the operator's launch command. Gondola
+routes to these backends without knowing or controlling any of
+them, and mismatches fail silently at the client. Evidence,
+2026-12-03: Jarvis's router spawned instances with stock
+settings (coder n_ctx 4096, brain n_ctx 9984) while a client
+sent ~24,800-token requests; every request bounced with a
+llama.cpp context-overflow 400, the client read it as a session
+problem and died, and the only record was scattered across log
+files on two machines. Anton never hit this because its presets
+carry explicit context sizes. Goal: gondola holds the desired
+serving parameters for each router backend, renders and applies
+them where it has a channel, stages them where it does not,
+continuously observes the effective parameters, and surfaces
+drift loudly — before a client eats the failure.
+
+28.2 Definitions. *Serving parameters*: the per-model set in
+28.3. *Desired*: the parameters in gondola's config (28.4).
+*Observed*: the parameters a loaded instance was actually
+spawned with, read back from the router (28.7). *Drift*:
+observed ≠ desired (after the train-cap rule, 28.10), or
+observed ctx-size below the backend's `expected_min_ctx`.
+*Apply tier* (per backend): `auto` where gondola has a host
+channel to write the preset file (Anton, via the engine agent,
+28.11); `manual` where it does not (Jarvis — gondola stages,
+the operator relaunches, gondola verifies).
+
+28.3 Parameter set (v1). `ctx-size`, `n-cpu-moe`,
+`cache-type-k`, `cache-type-v`, `n-gpu-layers`, `parallel`.
+This is a closed set: config validation rejects any other key
+loudly, naming the backend, model, and key. Growing the set is
+a config-schema change, not a code hunt.
+
+28.4 Config. Each router backend gains an optional `serving`
+block: `tier`, `preset_path`, `expected_min_ctx`, and `models`
+— a map from router model ids (the names in the router's
+/models, not gondola role names: serving is a property of the
+engine, not the routing) to parameter maps. The auto tier
+writes through the backend's section 25 agent channel
+(`agent_url` / `agent_token`), which validation therefore
+requires for tier `auto`. Non-router backends (the ollama
+dialect) reject a `serving` block at load. Fleet example:
+
+```yaml
+backends:
+  Jarvis:
+    url: http://10.0.0.152:9931
+    dialect: openai
+    serving:
+      tier: manual
+      preset_path: 'C:\llama-models\presets.ini'
+      expected_min_ctx: 65536
+      models:
+        qwen3-14b:        { ctx-size: 65536 }
+        qwen3-coder-30b:  { ctx-size: 65536, n-cpu-moe: 24 }
+        qwen3-4b-instruct: { ctx-size: 65536 }
+  Anton:
+    url: http://10.0.0.80:11437
+    dialect: openai
+    agent_url: http://10.0.0.80:8090
+    serving:
+      tier: auto
+      preset_path: /home/ryan/llama-models/presets.ini
+      expected_min_ctx: 32768
+      models:
+        qwen3-8b:         { ctx-size: 65536, cache-type-k: q4_0, cache-type-v: q4_0, n-gpu-layers: 99 }
+        qwen3-coder-30b:  { ctx-size: 32768, cache-type-k: q4_0, cache-type-v: q4_0, n-cpu-moe: 32 }
+        qwen3-4b-instruct: { ctx-size: 65536, cache-type-k: q4_0, cache-type-v: q4_0, n-gpu-layers: 99 }
+```
+
+The Anton block is the fleet's hand-kept presets.ini imported
+as the starting desired state (no behaviour change on
+adoption). Jarvis's `n-cpu-moe: 24` is a proposed starting
+value, flagged untested.
+
+28.5 Rendering. Gondola renders a backend's complete
+presets.ini from config — the whole file, single source of
+truth; hand edits to the file are overwritten on the next
+apply and detected as drift until then. Rendering is
+deterministic (models and keys sorted) so diffs are
+reviewable. Per-model .ini files dropped into a models
+directory are silently ignored by the router (proven during
+the two-backend consolidation): the single `--models-preset`
+file is the only carrier. A manual-tier backend whose router
+was launched without `--models-preset` can satisfy desired
+values via launch flags (e.g. `-c 65536` inheritance); 28.7
+compares observed values, not files, so that state reads as
+satisfied, not drift.
+
+28.6 Apply. Applying is an explicit action
+(`POST /admin/serving/apply`), never a side effect of saving
+settings; a save changes desired state only. Auto tier, in
+order: (1) for each model whose parameters changed, wait for
+its in-flight count to reach zero (poll; 120 s timeout — on
+timeout, abort with a loud error, the host untouched: nothing
+written, nothing unloaded); (2) `POST /models/unload` for
+each changed model ("not running" is a state, not an error);
+(3) render the preset and write it via the host channel
+(28.11); (4) `GET /models?reload=1` on the router; the model
+respawns with new parameters on its next request, or
+immediately when the apply call sets `load_now` (a load that
+answers "already running" proceeds to the wait); (5) verify
+per 28.7 on next load — with `load_now`, synchronously, and
+a mismatch rolls back (28.8). The unload-before-reload order
+is drill-proven on the fleet's router build (2026-12-03): a
+preset reload drops loaded models from the router's
+registry, after which unload fails with "model is not
+running" while the instance still holds its memory — the
+originally drafted write → reload → unload order cannot
+work on this build.
+Manual tier: apply marks the desired state *staged* and
+returns the rendered preset plus the launch line; when gondola
+observes a loaded instance whose spawn arguments match the
+staged values, the state flips to *verified* automatically.
+Nothing about manual tier blocks routing. Requests arriving
+while their model is unloaded for an apply wait for the
+respawn under the same lock discipline as section 25 swaps;
+an apply never fails an in-flight or queued request. (The
+serving subsystem counts in-flight requests per model for the
+drain; the section 26 counter is per-backend.)
+
+28.7 Detection and drift (always on). Gondola polls each
+router backend's `/models` on the health cadence (in this
+codebase health is read-driven: /health and /admin/serving
+refresh observations through a five-second cache) — per model:
+loaded state, spawn arguments parsed into observed parameters,
+train context. Passively, when a proxied response is a
+llama.cpp context-overflow 400, gondola parses `n_ctx` from
+the error body and records it as the observed ctx-size for
+that backend and model; the recording happens after delivery,
+off the response path. Drift is computed per model and
+surfaced in /health (a per-backend `serving` detail), the
+console (a Serving section with a drift badge), and the
+activity feed — one `SERVING-DRIFT` line per state change,
+never per poll. `SERVING-APPLY`, `SERVING-VERIFY` (pass or
+fail), `SERVING-APPLY-FAIL`, and `SERVING-REVERT` lines record
+applies and their readbacks, with old → new values.
+
+28.8 Failure handling and rollback. Before overwriting, an
+apply reads the preset currently on the host back through the
+agent (`GET /preset`), so rollback restores the bytes that
+were actually serving; gondola also retains the last-applied
+content per backend in memory (like the activity log; a
+restart re-adopts the config as desired) for agents without
+the read endpoint. If a
+respawned instance fails to load, or loads with arguments
+that do not match desired, gondola (auto tier) restores the
+previous preset, reloads, forces a load of the affected model
+on the old parameters, and logs `SERVING-APPLY-FAIL` with the
+cause verbatim. A bad edit must never leave a model unloaded
+or serving worse than before the apply. Manual tier: a failed
+verification keeps the staged state and shows the mismatch.
+Revert (`POST /admin/serving/revert`) restores the desired
+state from before the last apply as the effective desired —
+via a runtime override, so the config file keeps the newer
+values and a restart re-adopts them — and applies or stages
+it like any other apply.
+
+28.9 API and console surface. The settings document (section
+16) carries the `serving` blocks; renames (16.4) do not affect
+them (they key on router model ids, not backend names).
+`GET /admin/serving` — per backend: tier, preset_path,
+desired, observed, per-model drift, staged/verified state.
+`POST /admin/serving/apply` `{backend, load_now?}` — 28.6;
+returns per-model results. `POST /admin/serving/revert`
+`{backend}` — 28.8. `GET /admin/serving/preset?backend=<name>`
+— the rendered presets.ini (text/plain); for manual tier the
+launch line rides in the `X-Gondola-Launch-Line` response
+header (and in the /admin/serving view), so the body stays a
+file the operator can save verbatim. Console: a Serving
+section lists each router backend with desired vs observed
+per model, the drift badge, and Apply / Revert /
+Copy-launch-line actions according to tier; desired values
+are edited through Settings.
+
+28.10 Validation. Unknown parameter key: config load error
+naming the backend, model, and key. `ctx-size` below 1024:
+config load error. Tier other than `auto`/`manual`, a missing
+`preset_path`, an empty model set, tier `auto` without
+`agent_url`: config load errors. Desired `ctx-size` above the
+model's train context (when the router reports one) is not an
+error — llama.cpp caps silently, so drift compares both sides
+capped at the train context, and the cap itself is shown in
+the serving state (qwen3-14b: desired 65536, cap 40960,
+observed 40960 = satisfied).
+
+28.11 Companion lab work (not gondola code). Anton's engine
+agent gains `POST /preset` (existing token auth): it writes
+the request body to the serving block's configured preset
+path, nothing else; `GET /preset` reads that same path back
+for 28.8's rollback capture. Jarvis's router is relaunched once with
+`--models-preset C:\llama-models\presets.ini` alongside the
+`-c 65536` fix, after which the launch line never changes
+again.
+
+28.12 Tests. Golden-file preset rendering (deterministic,
+the 28.4 fleet example); validation rejections (unknown key,
+ctx floor, serving on an ollama backend, auto without an
+agent); drift computation (mismatch, the train-cap rule,
+launch-flag inheritance satisfying desired, the
+expected_min_ctx floor); spawn-argument parsing;
+overflow-400 parsing from the recorded 2026-12-03 error body;
+an apply cycle against a fake router and agent; rollback on a
+bad spawn; manual-tier staging; and the pass-through guard —
+after a full apply cycle, requests naming a model explicitly
+reach the backend with that exact name.
+
+28.13 Non-goals. Ollama-dialect backends (no serving
+management). Auto-apply on settings save. Router launch flags
+other than through the rendered launch line (models-max,
+host/port stay operator territory). A Jarvis host agent —
+manual tier is the Jarvis story until one exists.
+Embedding/pooling parameters and sampling defaults (client
+concerns).

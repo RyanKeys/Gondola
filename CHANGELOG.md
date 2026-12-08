@@ -17,6 +17,35 @@ All notable changes to gondola are recorded here. The format follows
   and is documented as a mix-in alternative, no longer the
   presented default. Docs only — no code or behaviour change.
 
+## [0.14.0] — 2026-12-03
+
+### Added
+
+- **§28 serving parameters — gondola-managed llama.cpp router
+  settings.** A router backend may declare a `serving` block:
+  the per-model spawn parameters gondola desires (`ctx-size`,
+  `n-cpu-moe`, `cache-type-k`/`v`, `n-gpu-layers`, `parallel`
+  — a closed set, validated loudly), a tier, the host's preset
+  path, and an `expected_min_ctx` floor. Gondola renders the
+  backend's complete presets.ini from config and applies it
+  only on the explicit `POST /admin/serving/apply` — never on
+  a settings save. Tier `auto` writes through the backend's
+  §25 agent channel (the agent gains a token-authed
+  `POST /preset`), reloads the router, drains and unloads
+  changed models, and verifies the respawn's arguments,
+  rolling back to the previous preset on any mismatch; tier
+  `manual` stages the preset and the exact relaunch line for
+  the operator and flips to verified when the staged values
+  are observed live. `POST /admin/serving/revert` restores the
+  pre-apply desired state. Always on: gondola polls each
+  router's model list for loaded state, spawn arguments, and
+  train context, parses `n_ctx` out of context-overflow 400
+  bodies on the proxy path, and surfaces drift in `/health`,
+  the new console Serving section, and `SERVING-*` activity
+  lines. Motivated by the 2026-12-03 Hermes queue outage: a
+  router spawning stock instances served coder at n_ctx 4096
+  against ~24,800-token requests, invisibly to gondola.
+
 ## [0.13.2] — 2026-12-06
 
 ### Fixed
