@@ -51,6 +51,12 @@ type BackendCfg struct {
 	// backends only; absent or empty disables the feature for
 	// the backend.
 	Warm []string `yaml:"warm" json:"warm,omitempty"`
+	// ReleaseOnModeExit is the section 29 opt-out. It is a
+	// pointer so an explicit false survives YAML and settings
+	// round trips distinctly from absence: absent (and true)
+	// releases a router backend when it leaves the active set;
+	// false leaves its models resident.
+	ReleaseOnModeExit *bool `yaml:"release_on_mode_exit,omitempty" json:"release_on_mode_exit,omitempty"`
 	// Serving is the llama.cpp router serving block (section 28):
 	// the per-model spawn parameters gondola desires, renders into
 	// the router's presets file, applies, and watches for drift.
@@ -105,6 +111,12 @@ func (p ServingParam) Int() (int, bool) {
 
 // IsOpenAI reports whether the backend speaks the OpenAI dialect.
 func (b BackendCfg) IsOpenAI() bool { return b.Dialect == "openai" }
+
+// releaseOnModeExit reports the section 29 default: release
+// unless the backend explicitly opts out with false.
+func (b BackendCfg) releaseOnModeExit() bool {
+	return b.ReleaseOnModeExit == nil || *b.ReleaseOnModeExit
+}
 
 // RoleTarget is what a role resolves to. In YAML a role is either a
 // plain model name (shorthand for Default alone) or a mapping with a

@@ -26,7 +26,7 @@ const activityCapacity = 300
 type activityEntry struct {
 	id              uint64
 	Time            time.Time `json:"time"`
-	Kind            string    `json:"kind"` // "route", "response", "mode", "config", "wake", "warm"
+	Kind            string    `json:"kind"` // "route", "response", "mode", "config", "wake", "warm", "release"
 	Mode            string    `json:"mode,omitempty"`
 	Requested       string    `json:"requested,omitempty"`
 	Served          string    `json:"served,omitempty"`

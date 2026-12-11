@@ -4,7 +4,41 @@ All notable changes to gondola are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions match the
 `version` constant in the code and the GitHub release tags.
 
-## [Unreleased]
+## [0.18.0] — 2026-12-10
+
+### Added
+
+- **Mode-exit release** (SPEC §29): switching modes now frees
+  the machine that leaves. When a successful transition — an
+  explicit set or a dev-TTL expiry — takes a llama.cpp router
+  backend out of the active set, gondola unloads every model
+  its router reports resident (`GET /models`, then
+  `POST /models/unload` per model, API key carried), not just
+  the warm set. "Active" is defined once and shared with §24:
+  an ordinary mode's default plus its role assignments
+  (on-call by prefix, pin, or alias is not active), and
+  **every configured backend in a `policy: auto` mode**,
+  because the §26 scorer can route to any of them and wake a
+  sleeping one for the roles allowed to — so `auto` → `home`
+  releases the gaming PC even though auto names only the
+  always-on default. The switch only queues the release; an
+  attempt runs immediately in its own goroutine and the 60s
+  maintenance tick retries. Live traffic is never unloaded
+  under: the §15.6 registry (queued admission waiters
+  included) defers the release until the backend drains, a
+  per-backend traffic gate closes the race around the check,
+  and flipping back before the drain cancels it. An
+  unreachable backend is skipped silently — gondola never
+  wakes a machine to free it; a non-router backend gets one
+  loud activity note per exit; grouped backends release like
+  any other; startup releases nothing. Default on, with a
+  per-backend `release_on_mode_exit: false` opt-out that
+  survives console saves distinctly from absence. `RELEASE`
+  log lines and `release` activity entries record each model,
+  excluded from throughput and the §26.11 priors, and §24
+  never re-warms a backend while it stays inactive. Warm
+  eligibility follows the same active definition, so a warm
+  list is now asserted in an auto mode too.
 
 ### Changed
 

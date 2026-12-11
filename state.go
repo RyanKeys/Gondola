@@ -46,31 +46,67 @@ func (s *StateStore) Set(mode string) error {
 }
 
 // ModeManager resolves the effective mode, applying TTL expiry.
+// mu serializes effective-mode reads that may expire a TTL with
+// explicit sets, so each real transition is observed exactly
+// once. onChange, when installed by the Dispatcher, is called
+// after mu is released for every successful transition — an
+// explicit set and a TTL expiry alike (section 29).
 type ModeManager struct {
-	cfg   *Config
-	store *StateStore
+	cfg      *Config
+	store    *StateStore
+	mu       sync.Mutex
+	onChange func(from, to string)
 }
 
 func NewModeManager(cfg *Config, store *StateStore) *ModeManager {
 	return &ModeManager{cfg: cfg, store: store}
 }
 
-// Current returns the effective mode name and its config. A mode whose
-// TTL has expired atomically falls back to the default mode.
-func (m *ModeManager) Current() (string, ModeCfg) {
+type modeTransition struct{ from, to string }
+
+func (m *ModeManager) notify(transitions []modeTransition) {
+	if m.onChange == nil {
+		return
+	}
+	for _, tr := range transitions {
+		if tr.from != tr.to {
+			m.onChange(tr.from, tr.to)
+		}
+	}
+}
+
+// currentLocked is Current with m.mu already held. The returned
+// transition is non-nil only when this read successfully persisted
+// a TTL fallback to a different mode.
+func (m *ModeManager) currentLocked() (string, ModeCfg, *modeTransition) {
 	st, ok := m.store.Get()
 	if !ok {
-		return m.cfg.DefaultMode, m.cfg.Modes[m.cfg.DefaultMode]
+		return m.cfg.DefaultMode, m.cfg.Modes[m.cfg.DefaultMode], nil
 	}
 	mc, defined := m.cfg.Modes[st.Mode]
 	if !defined {
-		return m.cfg.DefaultMode, m.cfg.Modes[m.cfg.DefaultMode]
+		return m.cfg.DefaultMode, m.cfg.Modes[m.cfg.DefaultMode], nil
 	}
 	if mc.TTLDur > 0 && !st.SetAt.IsZero() && time.Since(st.SetAt) > mc.TTLDur {
-		_ = m.store.Set(m.cfg.DefaultMode)
-		return m.cfg.DefaultMode, m.cfg.Modes[m.cfg.DefaultMode]
+		var tr *modeTransition
+		if err := m.store.Set(m.cfg.DefaultMode); err == nil && st.Mode != m.cfg.DefaultMode {
+			tr = &modeTransition{from: st.Mode, to: m.cfg.DefaultMode}
+		}
+		return m.cfg.DefaultMode, m.cfg.Modes[m.cfg.DefaultMode], tr
 	}
-	return st.Mode, mc
+	return st.Mode, mc, nil
+}
+
+// Current returns the effective mode name and its config. A mode whose
+// TTL has expired atomically falls back to the default mode.
+func (m *ModeManager) Current() (string, ModeCfg) {
+	m.mu.Lock()
+	name, mode, tr := m.currentLocked()
+	m.mu.Unlock()
+	if tr != nil {
+		m.notify([]modeTransition{*tr})
+	}
+	return name, mode
 }
 
 // ExpiresIn reports the remaining TTL of the active mode, or -1.
@@ -94,7 +130,25 @@ func (m *ModeManager) Set(name string) error {
 	if _, ok := m.cfg.Modes[name]; !ok {
 		return &UnknownModeError{Name: name, Valid: m.cfg.ModeNames()}
 	}
-	return m.store.Set(name)
+	m.mu.Lock()
+	// Resolve the old effective mode first: a TTL that expired
+	// before this explicit set is its own transition, and the
+	// explicit set then transitions from the fallback.
+	old, _, tr := m.currentLocked()
+	err := m.store.Set(name)
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	var transitions []modeTransition
+	if tr != nil {
+		transitions = append(transitions, *tr)
+	}
+	if old != name {
+		transitions = append(transitions, modeTransition{from: old, to: name})
+	}
+	m.notify(transitions)
+	return nil
 }
 
 type UnknownModeError struct {

@@ -556,9 +556,12 @@ estimator's `est_input_tokens` / `est_output_tokens`. The registry
 is in-memory like the ring — a live view, not an audit trail — and
 follows the §10 admin rule via the same gate as `/admin/activity`.
 
-Observability only: nothing in the registry feeds back into
-routing, estimation, or mode behaviour, and a named model is
-observed exactly as asked — never substituted, never reordered.
+Nothing in the registry feeds back into routing or estimation,
+and a named model is observed exactly as asked — never
+substituted, never reordered. Its one behavioural reader is
+section 29, which reads the per-backend count (queued and
+generating alike) as the drain guard before unloading a backend
+a mode change took out of service.
 The section 30 admission queue extends this registry rather than
 inventing a second one.
 
@@ -719,7 +722,9 @@ function so tests can observe it without re-executing.
 
 When a mode is set explicitly (`POST /mode` or the console), the
 dispatcher immediately sends one Wake-on-LAN packet to each machine
-the new mode can route to — its default plus its role assignments —
+the new mode names — its default plus its role assignments (an
+auto mode's wider active set, section 29.2, does not widen
+wake-ahead; the scorer wakes on demand) —
 that is asleep and has a MAC configured, provided the mode allows
 waking. Machines already answering are left alone; machines the mode
 forbids waking are never touched. Wake-ahead does not wait for the
@@ -918,17 +923,19 @@ established when the backend is next observed up, including
 after a real request wakes it.
 
 24.6 Modes. A backend is eligible for warming only while it
-is active in the current mode — the mode's default or named
-by at least one role assignment. A backend the mode marks
-ignored (or merely on-call by prefix) is never warmed: in
-the reference fleet's home mode the gaming PC is ignored, so
-nothing is held in its VRAM while its owner plays.
-Eligibility is recomputed on every pass, so a mode change
-takes effect without restart. Models on a backend that
-leaves the active set are not actively unloaded — gondola
-issues no unload calls; the router reclaims them on its own
-terms (on a multi-slot router they simply stay until
-evicted; gondola does not manage that).
+is active in the current mode, under the one definition
+section 29.2 states: an ordinary mode's default or a backend
+its role assignments name, and every configured backend in a
+`policy: auto` mode (the scorer can route to any of them). A
+backend an ordinary mode marks ignored (or merely on-call by
+prefix, pin, or alias) is never warmed: in the reference
+fleet's home mode the gaming PC is on-call at most, so nothing
+is held in its VRAM while its owner plays. Eligibility is
+recomputed on every pass, so a mode change takes effect
+without restart. Warming itself issues no unload calls;
+releasing a backend that leaves the active set is section
+29's job, and this loop never re-warms what it released while
+the backend stays inactive.
 
 24.7 Traffic safety. A warm load on a single-slot router
 (Anton runs `--models-max 1`) evicts the resident model, so
@@ -1665,6 +1672,168 @@ host/port stay operator territory). A Jarvis host agent —
 manual tier is the Jarvis story until one exists.
 Embedding/pooling parameters and sampling defaults (client
 concerns).
+
+## 29. Mode-exit release — switching modes frees the machine that leaves (specified 2026-12-06; built 2026-12-10)
+
+Approved by Ryan with the draft's three decisions resolved as
+recommended: release is default ON for router backends with a
+per-backend opt-out (D1); a backend with live traffic defers
+until it drains (D2); dev-TTL expiry counts as a mode change
+(D3). Ships in v0.18.0.
+
+29.1 Problem. Section 24 asserts residency on machines
+entering service; nothing released it on machines leaving.
+Evidence, 2026-12-06: the mode switched away -> home before
+the operator gamed on JARVIS. Gondola stopped routing there,
+but JARVIS's router still held three models resident — RAM and
+VRAM stayed pinned until they were unloaded by hand through
+the router API. The mode switch is the operator's statement
+that the machine is out of service; freeing it is part of the
+switch.
+
+29.2 Active, defined once. A backend releases when a
+transition takes it from active to inactive, and "active" is
+a config-level fact shared with section 24.6 (`modeActive`):
+
+- An ordinary mode activates its `default` and the backends
+  its role assignments name. A backend reachable only by an
+  `X-Backend` pin, a bare alias, or a model-family prefix is
+  on-call, not active: the mode itself assigns it nothing.
+- A `policy: auto` mode activates **every configured
+  backend**. That is what the section 26 scorer does, not a
+  simplification: it scores every backend for a role or
+  model-less request, any backend that is up can win
+  regardless of the mode's default or its replaced role
+  assignments, and a down backend with a MAC can win and be
+  woken when the mode allows waking and the role is in
+  `wake_for_roles`. The per-request exclusions — down with no
+  wake path, an observed VRAM fit ceiling, no evidence for
+  one explicit model — are dynamic scoring facts, so they do
+  not shrink the set a later request can route to. On the
+  reference fleet this is the whole point: auto names only
+  Anton, but it can route to and wake JARVIS, so auto -> home
+  releases JARVIS.
+
+A backend active in both modes is never touched.
+
+29.3 Trigger. Every successful mode transition observed
+after startup: an explicit set (`POST /mode`, the console,
+the CLI) and a TTL expiry falling back to the default mode,
+which is a mode change like any other (D3). Mode reads and
+sets are serialized in the mode manager, so each transition
+is observed exactly once; a TTL that expired before an
+explicit set transitions first, then the set transitions
+from the fallback. The transition only queues the exits — an
+attempt runs in its own goroutine, so the switch itself never
+blocks or fails on a release. Setting the mode already in
+effect transitions nothing. Startup releases nothing,
+including a TTL that expired while the process was down: the
+starting mode is resolved before the transition hook is
+installed, so a restart never unloads a fleet on its own
+initiative.
+
+29.4 Action. For each exiting router (openai-dialect)
+backend: `GET /models`, then `POST /models/unload` for every
+model reported `loaded` — all of them, not just the warm set,
+because the backend is out of the serving path entirely.
+Calls carry the backend's API key when one is configured,
+through the same router helpers section 24 loads with, on
+bounded clients (never the unbounded proxy client). A model
+reported `loading` is neither interrupted nor forgotten: the
+release stays pending and the next tick frees it once it
+lands. A transient router failure likewise stays pending and
+logged (`RELEASE-FAIL`); the 60 s maintenance tick is the
+only retry cadence. Engine groups (section 25) are no
+exemption: an exiting grouped backend releases its resident
+engine model the same way, with no swap and no agent call —
+deferred while a peer request holds the group lock, since the
+group is one physical GPU.
+
+29.5 Drain safety. Never unload under live traffic (D2). The
+guard is the section 15.6 in-flight registry — queued and
+generating alike, including a budgeted request the section
+30 admission queue is holding, which the section 26 counter
+deliberately does not count yet — plus a per-backend traffic
+gate that closes the race around it. A proxied request holds
+its backend's gate read-locked from just after it enters the
+registry until the handler returns; release checks the
+registry, then try-locks the gate. A request that registered
+and took the gate between the check and the try makes the try
+fail; a request that arrives during an unload waits at the
+gate, visible as a queued registry entry, then cold-loads as
+it would on any unloaded backend. No window lets an unload
+and a Gondola-committed request to the same backend run at
+once. A deferred release retries on the section 24
+maintenance tick, unbounded but logged (`RELEASE-DEFER` with
+the reason); a backend that never drains keeps its models
+and the log says why. A flip back to a mode where the backend
+is active again cancels its pending release outright, and an
+attempt already running stops between models when its entry
+is cancelled or replaced.
+
+29.6 Never wake to free. An unreachable exiting router backend is
+skipped silently and dropped — it is off or asleep, so there
+is nothing resident to free, and a machine that later wakes
+for its owner must not be unloaded by a stale queue entry.
+The release path holds no wake machinery at all; wake
+behaviour everywhere else is unchanged, including section
+18's wake-ahead targets.
+
+29.7 Non-router backends. Unload is a router-API operation.
+An exiting backend of another dialect, or an openai backend
+whose `/models` proves it is not a llama.cpp router, gets one
+loud activity note per mode exit (`RELEASE-UNSUPPORTED`, the
+section 24.9 pattern) and is otherwise skipped; the pending
+entry is dropped, so the tick never repeats the note.
+
+29.8 Config. Per backend, `release_on_mode_exit: false`
+opts a machine out — its models stay resident across mode
+exits. Absent (or true) releases (D1). The field is a pointer
+bool, so an explicit false survives YAML and the section 16
+settings document distinctly from absence; a console save
+can neither lose the opt-out nor invent one. There is no
+console control for it yet, on the section 24 `warm`
+precedent: it is set in the file and round-tripped untouched.
+
+29.9 Logging and statistics. One `RELEASE backend=...
+model=... modes=<old>-><new>` line and one activity entry
+(kind `release`) per model unloaded, plus the `RELEASE-DEFER`
+/ `RELEASE-FAIL` / `RELEASE-UNSUPPORTED` lines above. Release
+is an admin event like section 24's warm note: throughput
+counts only `route` entries and the section 26.11 priors only
+`response` entries, so release traffic enters no traffic
+statistic. A released warm model is also cleared from section
+24's last-observed residency, so `/admin/settings` never
+claims a model the router no longer holds.
+
+29.10 Pass-through. Release never substitutes or reroutes
+anything, and no client request is modified. An explicit
+request can still name a model on a released, on-call backend
+and is forwarded byte-identical; when the backend becomes
+active again its models cold-load on demand exactly as before
+this section, or are re-warmed by section 24 if configured.
+The one request-path cost is the traffic gate: a request that
+arrives during its backend's unload waits for that unload
+(bounded calls, seconds) instead of racing it.
+
+29.11 Tests. The active definition (ordinary default/roles,
+on-call excluded, auto activating every backend even with
+waking off); the realistic fleet end to end — beta warmed in
+an auto mode that names only alpha, every resident model
+unloaded on auto -> home with the API key carried, alpha
+untouched, release excluded from throughput, no re-warm in
+home, and an explicit named-model request afterwards
+byte-identical; drain deferral for a queued then generating
+registry entry, then release; the traffic gate held with no
+registry entry visible; flip-back cancellation; unreachable
+skipped with no magic packet; the opt-out; one unsupported
+note per exit for both an Ollama backend and an openai
+non-router; a grouped backend; dev-TTL expiry through the
+same machinery; startup releasing nothing; a loading model
+deferred then freed; the immediate attempt after a switch;
+concurrent ticks unloading each model once; and the settings
+round trip preserving explicit false versus absence. The
+release suite passes under `-race`.
 
 ## 30. Admission control and queue priority (specified and built 2026-12-07)
 

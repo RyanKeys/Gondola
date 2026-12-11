@@ -129,6 +129,19 @@ func (w *warmer) markResident(st *warmBackendState, model string, now time.Time)
 	}
 }
 
+// markUnloaded clears a warm model's last-observed residency
+// after section 29 unloads it, so the settings view does not keep
+// claiming a model the router no longer holds.
+func (w *warmer) markUnloaded(backend, model string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if st := w.backends[backend]; st != nil {
+		if ms := st.Models[model]; ms != nil {
+			ms.Resident = false
+		}
+	}
+}
+
 func (w *warmer) markUnsupported(st *warmBackendState) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -139,22 +152,6 @@ func (w *warmer) isUnsupported(st *warmBackendState) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return st.Unsupported
-}
-
-// warmEligible reports whether a backend is active in a mode for
-// warming (section 24.6): the mode's default, or named by at
-// least one role assignment. On-call and ignored backends are
-// never warmed.
-func warmEligible(mode ModeCfg, backend string) bool {
-	if mode.Default == backend {
-		return true
-	}
-	for _, b := range mode.Roles {
-		if b == backend {
-			return true
-		}
-	}
-	return false
 }
 
 // warmRouterModel is one entry of a router's GET /models report.
@@ -209,14 +206,13 @@ func fetchRouterModels(client *http.Client, bcfg BackendCfg) ([]warmRouterModel,
 	return out, nil
 }
 
-// postRouterLoad asks the router to load one model without
-// generating. The router's load call blocks until the model is
-// resident (or fails), which is why it gets the long-bound
-// client.
-func postRouterLoad(client *http.Client, bcfg BackendCfg, model string) error {
+// postRouterModel calls one router model action ("load" or
+// "unload") with the backend's API key when one is configured.
+// A missing endpoint is errNotRouter, exactly as on the read.
+func postRouterModel(client *http.Client, bcfg BackendCfg, action, model string) error {
 	payload, _ := json.Marshal(map[string]string{"model": model})
 	req, err := http.NewRequest(http.MethodPost,
-		strings.TrimRight(bcfg.URL, "/")+"/models/load", bytes.NewReader(payload))
+		strings.TrimRight(bcfg.URL, "/")+"/models/"+action, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -233,7 +229,7 @@ func postRouterLoad(client *http.Client, bcfg BackendCfg, model string) error {
 		return errNotRouter
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("router /models/load returned %s", resp.Status)
+		return fmt.Errorf("router /models/%s returned %s", action, resp.Status)
 	}
 	return nil
 }
@@ -256,13 +252,17 @@ func (d *Dispatcher) warmLoop() {
 // and recorded in the loop's state, never surfaced to a
 // request.
 func (d *Dispatcher) warmTick(now time.Time) {
+	// The same 60s maintenance pass retries section 29 releases
+	// that were deferred for traffic, before warming what the
+	// current mode keeps active.
+	d.releaseTick()
 	_, mode := d.modes.Current()
 	for _, name := range d.cfg.BackendNames() {
 		bcfg := d.cfg.Backends[name]
 		if len(bcfg.Warm) == 0 {
 			continue
 		}
-		if !warmEligible(mode, name) {
+		if !d.cfg.modeActive(mode, name) {
 			continue // mode-inactive: no traffic at all (24.6)
 		}
 		st := d.warm.backends[name]
@@ -331,7 +331,7 @@ func (d *Dispatcher) warmBackendTick(name string, bcfg BackendCfg, st *warmBacke
 			d.logf("WARM-SKIP backend=%s model=%s reason=recent-traffic served=%s", name, model, mark.model)
 			continue
 		}
-		if err := postRouterLoad(warmLoadClient, bcfg, model); err != nil {
+		if err := postRouterModel(warmLoadClient, bcfg, "load", model); err != nil {
 			if errors.Is(err, errNotRouter) {
 				d.warm.markUnsupported(st)
 				d.noteUnsupported(name, st, now)

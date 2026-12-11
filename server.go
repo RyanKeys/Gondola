@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const version = "0.17.0"
+const version = "0.18.0"
 
 // statusClientClosedRequest is 499, the de-facto client-closed-
 // request code (nginx convention): the status recorded when the
@@ -34,6 +34,7 @@ type Dispatcher struct {
 	sigCache signalCache            // shadow signal snapshots (section 26)
 	serving  *servingTracker        // llama.cpp router serving state (section 28)
 	warm     *warmer                // warm residency loop state (section 24)
+	releases *modeExitReleases      // mode-exit release queue and traffic gates (section 29)
 }
 
 func NewDispatcher(cfg *Config) *Dispatcher {
@@ -48,9 +49,18 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 		now:      newInflightRegistry(),
 		serving:  newServingTracker(cfg),
 		warm:     newWarmer(cfg),
+		releases: newModeExitReleases(cfg),
 	}
 	d.admit = newAdmissionController(cfg, d.inflight, d.now)
 	d.admit.logf = d.logf
+	d.releases.kick = func() { go d.releaseTick() }
+	// Resolve the starting mode before installing the section 29
+	// transition hook: startup itself releases nothing, including
+	// a TTL that expired while the process was down. Every
+	// transition observed after this point — explicit set or TTL
+	// expiry — queues its exits.
+	_, _ = d.modes.Current()
+	d.modes.onChange = d.queueModeExitReleases
 	return d
 }
 
@@ -382,6 +392,16 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		Class: prioClass.String(), Clamped: clampFired,
 	})
 	defer d.now.remove(nowID)
+	// The section 29 traffic gate: held read-locked for the rest
+	// of the handler, so a mode-exit release can never unload
+	// this backend while the request is queued, waking, swapping,
+	// or generating. A release already in progress makes this
+	// request wait at the gate, visible above as a queued
+	// registry entry; it then cold-loads exactly as it would have
+	// on any unloaded backend.
+	gate := d.releases.trafficGate(dec.Backend)
+	gate.RLock()
+	defer gate.RUnlock()
 	// The upstream call's context: the client's own, until
 	// admission on a budgeted backend replaces it with the
 	// section 31.2 child context below.
