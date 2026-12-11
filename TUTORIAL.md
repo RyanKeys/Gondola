@@ -63,8 +63,12 @@ Two ideas carry everything below:
   A request that names an exact model is passed through untouched —
   gondola never silently substitutes a different model.
 - **Modes are policy.** Switching modes changes which machines serve
-  and whether sleeping machines may be woken. Clients don't change
-  modes; you do, in the console or with the admin API.
+  and whether sleeping machines may be woken. A router machine the
+  new mode takes out of service also has its resident models
+  unloaded once its traffic drains, so coming home frees the gaming
+  PC; `release_on_mode_exit: false` on a backend keeps its models
+  resident instead. Clients don't change modes; you do, in the
+  console or with the admin API.
 
 ## Any OpenAI-compatible client
 

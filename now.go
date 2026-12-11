@@ -12,8 +12,9 @@ import (
 // is what is happening right now. The proxy adds an entry when a
 // routed request starts, marks it generating at the response's
 // first byte, and removes it when the request completes or the
-// client disconnects. Observation only: nothing here feeds back
-// into routing, estimation, or mode behaviour, and the section 30
+// client disconnects. Nothing here feeds back into routing or
+// estimation; section 29 reads the per-backend count only as a
+// drain guard before unloading an exited backend. The section 30
 // admission queue extends this registry rather than inventing a
 // second one.
 
@@ -174,6 +175,22 @@ func (r *inflightRegistry) snapshot() []inflightView {
 		out = append(out, v)
 	}
 	return out
+}
+
+// countBackend returns every registry entry committed to a
+// backend, queued and generating alike. Section 29 uses this
+// rather than the section 26 counter, which deliberately does
+// not count a budgeted request until admission.
+func (r *inflightRegistry) countBackend(backend string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, e := range r.entries {
+		if e.Backend == backend {
+			n++
+		}
+	}
+	return n
 }
 
 // requestedModel returns the model a registered request named,

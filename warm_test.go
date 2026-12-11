@@ -22,6 +22,8 @@ type fakeRouter struct {
 	mu           sync.Mutex
 	models       map[string]string // id -> status value
 	loads        []string          // models POSTed to /models/load
+	unloads      []string          // models POSTed to /models/unload (section 29)
+	modelAuth    []string          // Authorization headers seen on /models* calls
 	hits         map[string]int    // method+path -> count
 	chatBodies   [][]byte          // raw bodies seen at /v1/chat/completions
 	loadNoop     bool              // load returns 200 but never flips status
@@ -39,6 +41,9 @@ func (f *fakeRouter) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.hits[r.Method+" "+r.URL.Path]++
+		if strings.HasPrefix(r.URL.Path, "/models") {
+			f.modelAuth = append(f.modelAuth, r.Header.Get("Authorization"))
+		}
 		f.mu.Unlock()
 		switch {
 		case r.URL.Path == "/health":
@@ -88,6 +93,16 @@ func (f *fakeRouter) handler() http.Handler {
 			}
 			f.mu.Unlock()
 			_, _ = w.Write([]byte(`{"success":true}`))
+		case r.URL.Path == "/models/unload" && r.Method == http.MethodPost:
+			var body struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			f.unloads = append(f.unloads, body.Model)
+			f.models[body.Model] = "unloaded"
+			f.mu.Unlock()
+			_, _ = w.Write([]byte(`{"success":true}`))
 		case r.URL.Path == "/v1/chat/completions":
 			raw, _ := io.ReadAll(r.Body)
 			f.mu.Lock()
@@ -107,6 +122,12 @@ func (f *fakeRouter) loadCalls() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.loads...)
+}
+
+func (f *fakeRouter) unloadCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.unloads...)
 }
 
 func (f *fakeRouter) totalHits() int {
@@ -136,7 +157,11 @@ func warmDispatcher(t *testing.T, cfgText string) *Dispatcher {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewDispatcher(cfg)
+	d := NewDispatcher(cfg)
+	// Tests drive maintenance ticks by hand; the section 29
+	// immediate-attempt goroutine has its own test.
+	d.releases.kick = nil
+	return d
 }
 
 // twoRouterConfig: alpha is home's default, beta is ignored in
@@ -284,14 +309,20 @@ func TestWarmEligibilityFollowsMode(t *testing.T) {
 		t.Fatalf("beta loads after mode change = %v, want [m2]", got)
 	}
 
-	// Back home with beta's model evicted: beta is ignored
-	// again and draws nothing new.
+	// Back home with beta's model evicted: the first pass runs
+	// section 29's mode-exit release check (nothing resident to
+	// unload), and after that beta is ignored again and draws
+	// nothing new — warming never re-warms a released machine.
 	if err := d.modes.Set("home"); err != nil {
 		t.Fatal(err)
 	}
 	beta.setStatus("m2", "unloaded")
-	before := beta.totalHits()
 	d.warmTick(now.Add(2 * time.Minute))
+	if got := beta.unloadCalls(); len(got) != 0 {
+		t.Fatalf("beta unloads = %v, want none for an already-evicted model", got)
+	}
+	before := beta.totalHits()
+	d.warmTick(now.Add(3 * time.Minute))
 	if beta.totalHits() != before {
 		t.Fatalf("beta received traffic after returning to home mode: %d -> %d hits", before, beta.totalHits())
 	}

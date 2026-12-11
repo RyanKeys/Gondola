@@ -36,6 +36,14 @@ backends:
     vram_gb: 12
     tier: heavy
     warm: [qwen3-14b]
+    # Mode-exit release (section 29) is on by default: when a
+    # mode switch (or a dev TTL expiry) takes this backend out
+    # of service, gondola unloads every model its router holds,
+    # once traffic drains — an auto mode counts every backend
+    # it can score, so auto -> home frees this machine. It never
+    # wakes a sleeping machine to free it. Uncomment to keep
+    # this backend's models resident across mode exits:
+    # release_on_mode_exit: false
   # An Ollama backend (section 23) can be mixed into the same
   # fleet: omit the dialect (ollama is the default when absent)
   # and point at Ollama's port. Ollama model names keep their
