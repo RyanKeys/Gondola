@@ -52,20 +52,27 @@ type backendSignals struct {
 	// GroupResident is the resident backend of this backend's engine
 	// group ("" = ungrouped, or residency unknown).
 	GroupResident string
+	// FailurePenaltySec is the decayed penalty from recent routing
+	// failures (connection failures / proxy 5xx). Added to expected
+	// time so recently-unhealthy backends are steered around.
+	FailurePenaltySec float64
+	RecentFailures    int
 }
 
 // autoCandidate is one backend's scored (or excluded) candidacy.
 type autoCandidate struct {
-	Backend  string
-	Model    string // the model this backend would serve
-	Excluded string // exclusion reason; empty when scored
-	Resident bool
-	QueueSec float64
-	ColdSec  float64 // cold-load penalty, or the swap penalty for a non-resident grouped backend
-	WakeSec  float64
-	GenSec   float64
-	Expected float64 // QueueSec + ColdSec + WakeSec + GenSec
-	TPS      float64 // the tok/s the generation estimate used
+	Backend    string
+	Model      string // the model this backend would serve
+	Excluded   string // exclusion reason; empty when scored
+	Resident   bool
+	QueueSec   float64
+	ColdSec    float64 // cold-load penalty, or the swap penalty for a non-resident grouped backend
+	WakeSec    float64
+	GenSec     float64
+	FailureSec float64 // decayed penalty for recent routing failures
+	Failures   int     // recent failure count contributing to FailureSec
+	Expected   float64 // QueueSec + ColdSec + WakeSec + GenSec + FailureSec
+	TPS        float64 // the tok/s the generation estimate used
 }
 
 // autoDecision is the scorer's verdict.
@@ -139,6 +146,37 @@ func (c *Config) canServeExplicit(name, model string, s backendSignals) bool {
 	return resident
 }
 
+// candidateModels is the model each backend would serve for one
+// request: the role's per-backend model, the explicit model
+// untouched (pass-through), or each backend's default.
+func (c *Config) candidateModels(requested, role string) map[string]string {
+	explicit := requested != "" && role == ""
+	models := map[string]string{}
+	for _, name := range c.BackendNames() {
+		switch {
+		case role != "":
+			models[name] = c.Roles[role].Model(name)
+		case explicit:
+			models[name] = requested
+		default:
+			models[name] = c.Backends[name].DefaultModel
+		}
+	}
+	return models
+}
+
+// sharedOutputPrior is the largest trusted p90 among the
+// backend+model pairs that could serve one request.
+func sharedOutputPrior(models map[string]string, priors map[string]int) int {
+	common := 0
+	for name, model := range models {
+		if prior := priors[priorKey(name, model)]; prior > common {
+			common = prior
+		}
+	}
+	return common
+}
+
 // evaluateAuto scores every backend for req under policy and returns
 // the would-be decision. It never mutates anything.
 func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]backendSignals) autoDecision {
@@ -177,20 +215,19 @@ func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]ba
 		}
 	}
 
+	// One request has one expected output size. Backend+model
+	// histories are selection-biased (a backend that historically
+	// received short turns must not appear to generate this request
+	// in fewer tokens), so candidates share the largest trusted
+	// p90 among the pairs that could serve it. Rates remain
+	// backend+model specific; token count does not.
+	models := c.candidateModels(req.Requested, req.Role)
+	commonPrior := sharedOutputPrior(models, req.OutputPrior)
+
 	for _, name := range c.BackendNames() {
 		b := c.Backends[name]
 		s := sig[name]
-		cand := autoCandidate{Backend: name}
-
-		// The model this backend would serve.
-		switch {
-		case req.Role != "":
-			cand.Model = c.Roles[req.Role].Model(name)
-		case explicit:
-			cand.Model = req.Requested // pass-through: never a different model
-		default:
-			cand.Model = b.DefaultModel
-		}
+		cand := autoCandidate{Backend: name, Model: models[name]}
 
 		if explicit && !c.canServeExplicit(name, req.Requested, s) {
 			cand.Excluded = "no observable evidence it serves the explicit model"
@@ -257,13 +294,14 @@ func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]ba
 
 		// Scoring (section 26.4): expected time is queue wait +
 		// cold-load (or swap) penalty + wake penalty + estimated
-		// generation time at the measured (or prior) rate.
+		// generation time at the measured (or prior) rate, plus a
+		// decayed penalty for recent routing failures.
 		tps := tierTPS(b.Tier)
 		if measured, ok := s.TPS[cand.Model]; ok && measured > 0 {
 			tps = measured
 		}
 		cand.TPS = tps
-		candOut := estOutputTokens(estOutCap, req.OutputPrior[priorKey(name, cand.Model)])
+		candOut := estOutputTokens(estOutCap, commonPrior)
 		cand.GenSec = float64(candOut) / tps
 		cand.QueueSec = float64(s.InFlight+groupPeers) * cand.GenSec
 		switch {
@@ -274,7 +312,9 @@ func (c *Config) evaluateAuto(policy AutoCfg, req autoRequest, sig map[string]ba
 		default:
 			cand.ColdSec = policy.ColdLoadPenaltySec
 		}
-		cand.Expected = cand.QueueSec + cand.ColdSec + cand.WakeSec + cand.GenSec
+		cand.FailureSec = s.FailurePenaltySec
+		cand.Failures = s.RecentFailures
+		cand.Expected = cand.QueueSec + cand.ColdSec + cand.WakeSec + cand.GenSec + cand.FailureSec
 		dec.Candidates = append(dec.Candidates, cand)
 	}
 
@@ -359,6 +399,8 @@ func topFactor(dec autoDecision, winner autoCandidate, req autoRequest) string {
 			fmt.Sprintf("%s is awake, %s would need a wake", winner.Backend, actual.Backend)},
 		{"gen", actual.GenSec - winner.GenSec,
 			fmt.Sprintf("%s generates faster for this model (%.0f vs %.0f tok/s)", winner.Backend, winner.TPS, actual.TPS)},
+		{"failure", actual.FailureSec - winner.FailureSec,
+			fmt.Sprintf("%s recently failed/unreachable (%d recent), %s healthy", actual.Backend, actual.Failures, winner.Backend)},
 	}
 	sort.Slice(diffs, func(i, j int) bool { return diffs[i].d > diffs[j].d })
 	if diffs[0].d > 0 {
@@ -376,8 +418,8 @@ func renderCandidates(dec autoDecision) string {
 			parts = append(parts, fmt.Sprintf("%s:excluded(%s)", cand.Backend, cand.Excluded))
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s:%.1fs(queue=%.1f cold=%.1f wake=%.1f gen=%.1f)",
-			cand.Backend, cand.Expected, cand.QueueSec, cand.ColdSec, cand.WakeSec, cand.GenSec))
+		parts = append(parts, fmt.Sprintf("%s:%.1fs(queue=%.1f cold=%.1f wake=%.1f gen=%.1f fail=%.1f n=%d)",
+			cand.Backend, cand.Expected, cand.QueueSec, cand.ColdSec, cand.WakeSec, cand.GenSec, cand.FailureSec, cand.Failures))
 	}
 	return strings.Join(parts, " ")
 }
@@ -598,13 +640,14 @@ func outputPriors(entries []activityEntry, samples, minSamples int) map[string]i
 // section 26.4 QueueSec term still reads counts only; the token
 // sum is admission's alone.
 type inflightCounter struct {
-	mu     sync.Mutex
-	counts map[string]int
-	tokens map[string]int
+	mu      sync.Mutex
+	counts  map[string]int
+	pending map[string]int // routed/reserved, including admission-queued
+	tokens  map[string]int
 }
 
 func newInflightCounter() *inflightCounter {
-	return &inflightCounter{counts: map[string]int{}, tokens: map[string]int{}}
+	return &inflightCounter{counts: map[string]int{}, pending: map[string]int{}, tokens: map[string]int{}}
 }
 
 func (c *inflightCounter) inc(name string) {
@@ -621,10 +664,35 @@ func (c *inflightCounter) dec(name string) {
 	}
 }
 
+func (c *inflightCounter) reserve(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pending[name]++
+}
+
+func (c *inflightCounter) unreserve(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending[name] > 0 {
+		c.pending[name]--
+	}
+}
+
+// admitReserved converts a routing reservation into admitted
+// in-flight work without a gap another decision could miss.
+func (c *inflightCounter) admitReserved(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending[name] > 0 {
+		c.pending[name]--
+	}
+	c.counts[name]++
+}
+
 func (c *inflightCounter) get(name string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.counts[name]
+	return c.counts[name] + c.pending[name]
 }
 
 // charge adds an admitted request's estimated size to the
@@ -666,6 +734,85 @@ type signalCache struct {
 	sig map[string]backendSignals
 }
 
+// failureTracker records recent per-backend routing failures so the
+// auto scorer can penalize unhealthy backends. Only gondola-observed
+// forwarding failures are recorded (unreachable/connect failure and
+// upstream 5xx responses). It is safe for concurrent use.
+type failureTracker struct {
+	mu     sync.Mutex
+	events map[string][]time.Time
+	// serviceDown records the last time a backend answered with an
+	// upstream error (5xx): the machine is up, only the service is
+	// unhealthy. The wake path reads it to skip useless magic
+	// packets (SPEC.md section 32.2).
+	serviceDown map[string]time.Time
+}
+
+func newFailureTracker() *failureTracker {
+	return &failureTracker{events: map[string][]time.Time{}, serviceDown: map[string]time.Time{}}
+}
+
+// recordServiceDown marks backend as answering-but-unhealthy at at.
+func (f *failureTracker) recordServiceDown(backend string, at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serviceDown[backend] = at
+}
+
+// serviceDownWithin reports whether backend has a service-down
+// observation younger than window.
+func (f *failureTracker) serviceDownWithin(backend string, now time.Time, window time.Duration) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	at, ok := f.serviceDown[backend]
+	if !ok {
+		return false
+	}
+	if now.Sub(at) >= window {
+		delete(f.serviceDown, backend)
+		return false
+	}
+	return true
+}
+
+func (f *failureTracker) record(backend string, at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events[backend] = append(f.events[backend], at)
+}
+
+// penalty returns the decayed failure penalty and the contributing
+// failure count for backend over window. Each failure contributes
+// failurePenalty * (remaining/window), so penalties decay linearly
+// and a recovered backend is readmitted as events age out.
+func (f *failureTracker) penalty(backend string, now time.Time, window, failurePenalty float64) (float64, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ev := f.events[backend]
+	if len(ev) == 0 || window <= 0 || failurePenalty <= 0 {
+		return 0, 0
+	}
+	kept := ev[:0]
+	var sum float64
+	for _, t := range ev {
+		age := now.Sub(t)
+		if age < 0 || age >= time.Duration(window*float64(time.Second)) {
+			continue
+		}
+		kept = append(kept, t)
+		rem := 1 - (age.Seconds() / window)
+		if rem > 0 {
+			sum += failurePenalty * rem
+		}
+	}
+	if len(kept) == 0 {
+		delete(f.events, backend)
+	} else {
+		f.events[backend] = append([]time.Time(nil), kept...)
+	}
+	return sum, len(kept)
+}
+
 // snapshotSignals returns a cached-or-fresh snapshot of every
 // backend's observable state. Probes use short timeouts and run in
 // parallel. A backend that does not answer is simply down.
@@ -673,7 +820,13 @@ func (d *Dispatcher) snapshotSignals() map[string]backendSignals {
 	d.sigCache.mu.Lock()
 	defer d.sigCache.mu.Unlock()
 	if d.sigCache.sig != nil && time.Since(d.sigCache.at) < signalCacheTTL {
-		return d.sigCache.sig
+		// Probe facts may be cached; Gondola's own queue may not.
+		out := make(map[string]backendSignals, len(d.sigCache.sig))
+		for name, s := range d.sigCache.sig {
+			s.InFlight = d.inflight.get(name)
+			out[name] = s
+		}
+		return out
 	}
 	probe := &http.Client{Timeout: 2 * time.Second}
 	out := map[string]backendSignals{}
@@ -731,6 +884,43 @@ func (d *Dispatcher) snapshotSignals() map[string]backendSignals {
 // the activity ring under the policy's window and trust threshold.
 func (d *Dispatcher) outputPriors(policy AutoCfg) map[string]int {
 	return outputPriors(d.activity.recent(activityCapacity), policy.OutputPriorSamples, policy.OutputPriorMinSamples)
+}
+
+func (d *Dispatcher) noteBackendFailure(backend string) {
+	if d == nil || d.failures == nil || backend == "" {
+		return
+	}
+	d.failures.record(backend, time.Now())
+}
+
+// noteBackendServiceDown records that backend answered its proxy
+// request with an upstream error: the machine is up and only the
+// service is unhealthy (SPEC.md section 32.2).
+func (d *Dispatcher) noteBackendServiceDown(backend string) {
+	if d == nil || d.failures == nil || backend == "" {
+		return
+	}
+	d.failures.recordServiceDown(backend, time.Now())
+}
+
+func (d *Dispatcher) applyFailurePenalties(sigs map[string]backendSignals, policy AutoCfg) map[string]backendSignals {
+	if d == nil || d.failures == nil {
+		return sigs
+	}
+	window := policy.FailureWindowSec
+	pen := policy.FailurePenaltySec
+	if window <= 0 || pen <= 0 {
+		return sigs
+	}
+	now := time.Now()
+	out := make(map[string]backendSignals, len(sigs))
+	for name, s := range sigs {
+		p, n := d.failures.penalty(name, now, window, pen)
+		s.FailurePenaltySec = p
+		s.RecentFailures = n
+		out[name] = s
+	}
+	return out
 }
 
 // residencyCredit reports the openai-dialect backends credited with
@@ -827,7 +1017,20 @@ func (d *Dispatcher) shadowLog(entryID uint64, modeName string, req autoRequest)
 	}
 	req.OutputPrior = d.outputPriors(policy)
 	go func() {
-		dec := d.cfg.evaluateAuto(policy, req, d.withResidencyCredit(d.snapshotSignals(), policy))
+		sigs := d.withResidencyCredit(d.snapshotSignals(), policy)
+		sigs = d.applyFailurePenalties(sigs, policy)
+		start := time.Now()
+		dec := d.cfg.evaluateAuto(policy, req, sigs)
+		latency := time.Since(start)
+		agreed := !(dec.Backend != "" && dec.Backend != req.ActualBackend)
+		d.metrics.record(decisionRecord{
+			Mode: modeName, Requested: req.Requested,
+			Backend: dec.Backend, Model: dec.Model,
+			Agreed: agreed, Steered: !agreed,
+			FailureSec: chosenFailureSec(dec), Latency: latency,
+			Candidates: dec.Candidates, NoCandidate: dec.NoCandidate,
+			KeepActual: dec.KeepActual,
+		})
 		line, activity := formatShadow(modeName, req, dec)
 		d.logf("%s", line)
 		if entryID != 0 {

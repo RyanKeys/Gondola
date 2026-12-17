@@ -200,7 +200,9 @@ broadcast address, then poll reachability every 5 s (re-sending the packet
 every ~30 s) until `wake_timeout`. If the backend never comes up, the
 request fails with 502 (§8). If the mode has `wake: false`, a down backend
 fails immediately with 502 — the dispatcher must never wake a machine the
-mode says to leave alone.
+mode says to leave alone. Repeat attempts are throttled by the per-backend
+wake cooldown, and a backend known to be up with a down service is not
+magic-packeted at all (§32).
 
 ### 5.3 Model inventory
 
@@ -272,6 +274,8 @@ by tests (§11) that may not be weakened.
 ### 7.2 Admin endpoints (dispatcher-answered)
 
 - `GET /health` → `{ok, mode, backends: {<name>: up|down}}`
+- `GET /metrics` → bounded auto-decision aggregates and current
+  per-backend failure penalties (section 33)
 - `GET /mode` → `{mode}` plus `expires_in_s` when the mode has a TTL
 - `POST /mode` with `{"mode": "<name>"}` → sets and persists the mode.
   Unknown name → 400 with the list of configured modes.
@@ -1180,22 +1184,29 @@ dialect; engine-group residency (section 25); and two new static
 config facts per backend — `vram_gb` and `tier` (`light` or
 `heavy`, the generation-rate prior used until throughput is
 measured: 25 tok/s light, 50 heavy, 30 undeclared). Signal
-snapshots are cached for 10 s and probed off the response path.
+snapshots are cached for 10 s and probed off the response path;
+Gondola's own in-flight counts are refreshed on every snapshot,
+never cached, and include routed requests still waiting for
+admission. Live scoring and queue reservation are atomic, so a
+concurrent decision sees the request before it.
 Host telemetry (GPU utilisation, a game running on a backend) is
 deliberately out of scope: gondola cannot see it, and does not
 guess.
 
 26.4 Scoring. For each candidate, in seconds:
-`expected = queue + cold + wake + generation`, where queue is the
-backend's in-flight count times this request's generation
-estimate, cold is the cold-load penalty (default 30 s; the swap
-penalty, default 45 s, for a non-resident grouped backend; zero
-when the model is resident), wake is the wake penalty (default
-20 s) when the backend is down and the request may wake it, and
-generation is the estimated output tokens divided by the measured
-(or prior) tok/s. Lowest expected time wins, subject to 26.5.
-Every term is printed in the shadow line; there is no hidden
-weighting.
+`expected = queue + cold + wake + generation + failure`, where
+queue is the backend's in-flight count times this request's
+generation estimate, cold is the cold-load penalty (default 30 s;
+the swap penalty, default 45 s, for a non-resident grouped
+backend; zero when the model is resident, including under the
+26.11b residency credit), wake is the wake penalty (default 20 s)
+when the backend is down and the request may wake it, generation
+is the estimated output tokens divided by the measured (or prior)
+tok/s, and failure is the decayed penalty for recent routing
+failures (default 120 s per failure within a default 90 s sliding
+window; each failure's contribution decays linearly to zero as it
+ages out). Lowest expected time wins, subject to 26.5. Every term
+is printed in the shadow line; there is no hidden weighting.
 
 26.5 Guardrails. (a) Wake: a down backend is a candidate only
 when the request's role is in the policy's `wake_for_roles`
@@ -1234,10 +1245,16 @@ unchanged). Backends gain optional `vram_gb` (non-negative) and
 `tier` (`light` or `heavy`). A mode gains optional `policy`
 (`auto` is the only value) and an `auto` block: `wake_for_roles`
 (each must name a defined role), `min_saving_pct` (0–100),
-`allow_spill`, and the penalty overrides `wake_penalty_sec`,
+`allow_spill`, the penalty overrides `wake_penalty_sec`,
 `cold_load_penalty_sec`, `swap_penalty_sec` (non-negative; zero
-means the 26.4 defaults). Any other policy value, an unknown
-tier, or an out-of-range field is a startup error.
+means the 26.4 defaults), the estimator knobs
+`classify_short_tokens` (27.6), `output_prior_samples` and
+`output_prior_min_samples` (26.11a; non-negative, the minimum not
+above the window), `residency_credit_minutes` (26.11b;
+non-negative), and the failure-penalty knobs `failure_window_sec`
+and `failure_penalty_sec` (26.4; non-negative; zero means the
+defaults). Any other policy value, an unknown tier, or an
+out-of-range field is a startup error.
 
 26.9 Testing requirements. The scorer's decision table as unit
 tests (light role never wakes a sleeping backend; heavy role
@@ -1305,9 +1322,9 @@ naming the default as fallback/incumbent only.
 
 26.11 Estimator tuning (live, v0.13.2). Two scoring inputs in
 26.4 were systematically wrong for the fleet as it now runs, and
-are corrected here; the scoring formula itself — expected =
-queue + cold + wake + generation — is unchanged, and QueueSec
-remains (in-flight + group peers) × GenSec.
+are corrected here; the scoring terms below keep their meaning,
+the formula carries the failure term of 26.4, and QueueSec remains
+(in-flight + group peers) × GenSec.
 
 (a) Measured output prior. The expected output size was the
 request's explicit cap (max_tokens / num_predict) taken at face
@@ -1319,8 +1336,12 @@ backend+model, the eval_count of completed responses only
 never enter the prior), windowed to the last
 `output_prior_samples` responses (default 50) and trusted once
 at least `output_prior_min_samples` exist (default 5). The
-prior is the window's p90 (nearest rank). Per candidate,
-estOut = min(cap, prior) when both exist — the cap is a ceiling,
+prior is the window's p90 (nearest rank). One request has one
+expected output size: candidates share the largest trusted p90
+among the backend+model pairs that could serve it, because
+per-backend histories are selection-biased and must not make a
+slower backend appear to generate fewer tokens. Per candidate,
+estOut = min(cap, shared prior) when both exist — the cap is a ceiling,
 never the estimate — the prior alone when the request names no
 cap, the cap when no prior is trusted, and the 512-token
 default when neither exists. Negative sample counts are a
@@ -1866,8 +1887,8 @@ operator territory; scheduling is Gondola's half.
 probed — Gondola cannot observe a router's KV pool and does
 not guess). Gondola tracks the sum of admitted-but-unfinished
 requests' estimated sizes against it. The estimate is the §26
-input estimate plus the §26.11a reserved output for the
-backend+model pair (`admissionEstimate`): one accounting, so
+input estimate plus the §26.11a shared reserved output
+(`admissionEstimate`): one accounting, so
 scoring and admission can never disagree about a request's
 size — with a trusted prior the 34k cap reserves the prior,
 not the cap. A request that does not fit the currently-free
@@ -2128,3 +2149,108 @@ truncated stream, no response entry, no prior pollution, the
 charge fully released); clamp and abort composed; and the
 config validation and settings round-trips. The clamp and
 abort suites pass repeatedly under `-race`.
+
+## 32. Wake-on-demand efficiency (specified and built 2026-12-13)
+
+Motivation (audit finding #4): `ensureUp` (5.2) coalesced concurrent
+wakes but had no memory across attempts. Every request routed to a
+cold backend re-entered the wake loop and could block for
+`wake_timeout`, and magic packets were sent even when the machine
+was up but its service was down.
+
+32.1 Per-backend wake cooldown. A wake attempt records its
+completion time per backend (success or failure, at the end of the
+attempt). A request that finds the backend still down — after the
+ordinary reachability probe and the existing per-backend wake lock —
+within one wake timeout of that completion does not start another
+wake. It fails promptly (502 through the normal route) instead of
+re-sending magic packets and re-probing for up to `wake_timeout`.
+Concurrent requests still share one in-flight wake through the
+lock; when that wake succeeds they probe the backend up and
+proceed normally. A backend with no recent attempt — a genuinely
+cold one — wakes exactly as before.
+
+32.2 Service-down skip. An upstream 5xx (recorded as a routing
+failure in section 8) is evidence the machine is up and only its
+service is unhealthy. The failure tracker retains that
+service-down observation for the failure window (the current
+mode's `failure_window_sec` when it declares an auto policy, else
+the 90 s default). While the observation holds, the wake path
+sends no magic packet — both for on-demand wakes and for
+wake-ahead — because the packet cannot help a machine already
+awake; the section 26 failure penalty steers auto traffic away
+instead. The observation expires with the window, after which a
+down backend is wakeable again. Wake-ahead still never starts a
+cooldown: it does not wait, and the first request after a switch
+must still be able to drive the ordinary wake path.
+
+32.3 Reused probe client. Reachability probes in the wake path use
+reusable bounded HTTP clients rather than constructing a fresh
+client per request and per poll iteration. The proxy client
+remains unbounded (invariant 2).
+
+32.4 Tests. A cold backend wakes; a repeat request inside the
+cooldown returns without another magic packet or a full wake wait;
+the cooldown expires and the next request wakes again; a
+service-down observation suppresses magic packets for both
+on-demand and wake-ahead wakes and expires with the window; and a
+just-woken backend that is answering is reported up promptly.
+
+---
+
+## 33. Auto decision metrics — `GET /metrics` (specified and built 2026-12-13)
+
+Motivation (audit finding #6): the AUTO and SHADOW log lines already
+carry every per-decision term, the chosen factor, and the failure
+factor, but there was no aggregate — steering-agreement rate, penalty
+state, and decision latency could only be recovered by grepping the
+log. Scorer tuning (audit items #2 and #5) needs those aggregates.
+
+33.1 Recording. A single in-memory ring holds the most recent 500 auto
+decisions and resets on restart, like the activity feed. It records no
+request bodies and never influences routing. Each live AUTO verdict and
+each SHADOW verdict appends one record carrying the chosen (or would-be)
+backend and model, every candidate with its score terms, the winner's
+failure term, the scorer latency, and whether the policy agreed with
+the route. In shadow, agreement means the would-be backend equals the
+actual Resolve backend (a policy that declines to choose — pin,
+pass-through, or no candidate — counts as agreement, because it keeps
+the actual route). In live steering, agreement means the policy kept
+the pre-steering route rather than steering.
+
+33.2 Endpoint. `GET /metrics` returns, read-only and computed from the
+ring plus the failure tracker:
+
+```json
+{
+  "recent_decisions": 37,
+  "steering_agreements": 30,
+  "steering_disagreements": 7,
+  "steering_agreement_rate": 0.8108,
+  "steered_decisions": 7,
+  "avg_decision_latency_ms": 0.42,
+  "chosen_backends": {"Anton": 20, "Jarvis": 17},
+  "failure_penalties": {
+    "Anton": {"penalty_sec": 0, "recent_failures": 0,
+              "service_down": false, "failure_window_s": 90,
+              "failure_penalty_s": 120},
+    "Jarvis": {"penalty_sec": 60, "recent_failures": 1,
+               "service_down": false, "failure_window_s": 90,
+               "failure_penalty_s": 120}
+  }
+}
+```
+
+The agreement rate is `0` when the ring is empty.
+`failure_penalties` holds the current decayed penalty and contributing
+count for every configured backend, computed with the current mode's
+`failure_window_sec` / `failure_penalty_sec` when it declares an auto
+policy, else the config's auto policy, else the documented 90 s / 120 s
+defaults — the same knobs the scorer and wake path use. The endpoint
+follows `/health`: it is open like the health probe, not part of the
+`/admin/*` token surface.
+
+33.3 Tests. The ring is bounded; the agreement rate and average latency
+aggregate correctly; the penalty state reports the decayed value,
+count, and service-down observation; and the endpoint returns the
+documented shape.

@@ -403,19 +403,23 @@ func (a *admissionController) acquire(ctx context.Context, backend string, size 
 
 // admissionEstimate returns the section 30.1 estimated size of
 // one request to backend/served: the section 26 input estimate
-// plus the section 26.11a reserved output for that pair — the
+// plus the section 26.11a shared reserved output — the
 // estimator's view of the request, not a second accounting, so
 // scoring and admission can never disagree about how big a
 // request is. The prior window comes from the current mode's
 // auto policy when it declares one, else the config's auto
 // policy, else the section 26.11a defaults.
-func (d *Dispatcher) admissionEstimate(mode ModeCfg, backend, served string, inTok, outCap int) int {
+func (d *Dispatcher) admissionEstimate(mode ModeCfg, requested, role, backend, served string, inTok, outCap int) int {
 	policy, ok := mode.autoPolicy()
 	if !ok {
 		policy, _ = d.cfg.AutoPolicy()
 	}
 	priors := d.outputPriors(policy)
-	return inTok + estOutputTokens(outCap, priors[priorKey(backend, served)])
+	prior := sharedOutputPrior(d.cfg.candidateModels(requested, role), priors)
+	if servedPrior := priors[priorKey(backend, served)]; servedPrior > prior {
+		prior = servedPrior
+	}
+	return inTok + estOutputTokens(outCap, prior)
 }
 
 // release returns an admitted request's estimate to the free

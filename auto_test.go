@@ -704,3 +704,141 @@ func TestAutoResidencyCreditDefaults(t *testing.T) {
 		t.Error("negative residency_credit_minutes must fail validation")
 	}
 }
+
+func TestAutoFailurePenaltySteersAroundUnhealthyBackend(t *testing.T) {
+	c := autoTestConfig(t)
+	p := autoPolicy(t, c)
+	p.FailureWindowSec = 90
+	p.FailurePenaltySec = 120
+	req := autoRequest{Requested: "coder", Role: "coder", ActualBackend: "Anton", ActualServed: "qwen3-coder:30b", EstOutputTokens: 100}
+	// Model fits both backends (observed size 7GiB). Jarvis is faster (heavy tier).
+	sig := map[string]backendSignals{
+		"Anton":  sigUp(map[string]int64{"qwen3-coder:30b": 7 << 30}), // healthy, 25 tok/s
+		"Jarvis": sigUp(map[string]int64{"qwen3-coder:30b": 7 << 30}), // healthy, 50 tok/s
+	}
+	dec := c.evaluateAuto(p, req, sig)
+	if dec.Backend != "Jarvis" {
+		t.Fatalf("baseline: want Jarvis, got %s (%+v)", dec.Backend, dec.Candidates)
+	}
+	// Apply recent failure penalty to Jarvis (as scorer would see from tracker).
+	sig["Jarvis"] = backendSignals{Up: true, Resident: map[string]int64{"qwen3-coder:30b": 7 << 30}, TPS: map[string]float64{}, FailurePenaltySec: 120, RecentFailures: 1}
+	dec = c.evaluateAuto(p, req, sig)
+	if dec.Backend != "Anton" {
+		t.Fatalf("penalized Jarvis should be steered around, got %s (%+v)", dec.Backend, dec.Candidates)
+	}
+	for _, cand := range dec.Candidates {
+		if cand.Backend == "Jarvis" {
+			if cand.FailureSec != 120 || cand.Failures != 1 {
+				t.Fatalf("jarvis failure terms not propagated: %+v", cand)
+			}
+			if cand.Expected <= 120 {
+				t.Fatalf("expected should include failure penalty: %+v", cand)
+			}
+		}
+	}
+}
+
+func TestAutoFailurePenaltyDecaysAndReadmits(t *testing.T) {
+	ft := newFailureTracker()
+	now := time.Now()
+	ft.record("Jarvis", now.Add(-100*time.Second)) // outside 90s window
+	p, n := ft.penalty("Jarvis", now, 90, 120)
+	if p != 0 || n != 0 {
+		t.Fatalf("old failure should decay away: p=%v n=%d", p, n)
+	}
+
+	ft = newFailureTracker()
+	ft.record("Jarvis", now.Add(-45*time.Second)) // half-life in linear decay
+	p, n = ft.penalty("Jarvis", now, 90, 120)
+	if n != 1 {
+		t.Fatalf("recent failure should count: n=%d", n)
+	}
+	if p < 55 || p > 65 {
+		t.Fatalf("expected ~60s linear decay penalty, got %v", p)
+	}
+	// After window passes, no penalty (readmission).
+	p, n = ft.penalty("Jarvis", now.Add(46*time.Second), 90, 120)
+	if p != 0 || n != 0 {
+		t.Fatalf("failure should age out: p=%v n=%d", p, n)
+	}
+}
+
+func TestAutoFailoverPicksHealthyBackendOnConnectFailure(t *testing.T) {
+	// unhealthy backend returns connection error; healthy serves.
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", 500)
+			return
+		}
+		conn, _, _ := hj.Hijack()
+		conn.Close()
+	}))
+	defer bad.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"qwen3-coder:30b","message":{"role":"assistant","content":"ok"},"done":true,"eval_count":1,"eval_duration":1000000}`))
+	}))
+	defer good.Close()
+
+	c := &Config{
+		Backends: map[string]BackendCfg{
+			"Anton":  {URL: good.URL, DefaultModel: "qwen3-coder:30b", VRAMGB: 8, Tier: "light"},
+			"Jarvis": {URL: bad.URL, DefaultModel: "qwen3-coder:30b", VRAMGB: 12, Tier: "heavy", MAC: "AA:BB:CC:DD:EE:FF"},
+		},
+		Roles:       map[string]RoleTarget{"coder": {Default: "qwen3-coder:30b"}},
+		DefaultMode: "auto",
+		Modes: map[string]ModeCfg{
+			"auto": {Default: "Jarvis", Wake: false, Policy: "auto", Auto: &AutoCfg{FailurePenaltySec: 120, FailureWindowSec: 90}},
+		},
+	}
+	if err := c.validate(); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	d := NewDispatcher(c)
+	// Seed signal cache so scorer sees Jarvis as "up" with model resident and
+	// faster tier, making it the preferred candidate before the connect failure.
+	d.sigCache.mu.Lock()
+	d.sigCache.at = time.Now()
+	d.sigCache.sig = map[string]backendSignals{
+		"Anton":  {Up: true, Resident: map[string]int64{"qwen3-coder:30b": 1}, TPS: map[string]float64{}},
+		"Jarvis": {Up: true, Resident: map[string]int64{"qwen3-coder:30b": 1}, TPS: map[string]float64{}},
+	}
+	d.sigCache.mu.Unlock()
+
+	body := `{"model":"coder","messages":[{"role":"user","content":"hi"}],"stream":false}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	d.proxy(rec, req, "/v1/chat/completions")
+	res := rec.Result()
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		b, _ := io.ReadAll(res.Body)
+		t.Fatalf("expected failover to healthy backend, got status=%d body=%s", res.StatusCode, string(b))
+	}
+	// Failure should be recorded for Jarvis.
+	p, n := d.failures.penalty("Jarvis", time.Now(), 90, 120)
+	if n == 0 || p <= 0 {
+		t.Fatalf("expected recorded failure penalty for Jarvis, got p=%v n=%d", p, n)
+	}
+}
+
+func TestAutoFailurePenaltyConfigValidationAndDefaults(t *testing.T) {
+	c := autoTestConfig(t)
+	// defaults applied
+	p := autoPolicy(t, c)
+	if p.FailureWindowSec != defaultFailureWindowSec || p.FailurePenaltySec != defaultFailurePenaltySec {
+		t.Fatalf("defaults not applied: window=%v penalty=%v", p.FailureWindowSec, p.FailurePenaltySec)
+	}
+	// negative rejected
+	bad := *c
+	bad.Modes = map[string]ModeCfg{"auto": {Default: "Anton", Policy: "auto", Auto: &AutoCfg{FailureWindowSec: -1}}}
+	if err := bad.validate(); err == nil {
+		t.Fatal("negative failure_window_sec should be rejected")
+	}
+	bad2 := *c
+	bad2.Modes = map[string]ModeCfg{"auto": {Default: "Anton", Policy: "auto", Auto: &AutoCfg{FailurePenaltySec: -1}}}
+	if err := bad2.validate(); err == nil {
+		t.Fatal("negative failure_penalty_sec should be rejected")
+	}
+}

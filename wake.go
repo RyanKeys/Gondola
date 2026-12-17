@@ -99,10 +99,16 @@ func (d *Dispatcher) wakeAhead(modeName string) {
 	if !ok || !mode.Wake {
 		return
 	}
-	probe := &http.Client{Timeout: 2 * time.Second}
 	for _, name := range wakeTargets(d.cfg, mode) {
 		b := d.cfg.Backends[name]
-		if b.MAC == "" || reachable(probe, b) {
+		if b.MAC == "" || reachable(d.probeClient, b) {
+			continue
+		}
+		// The machine is up but its service is unhealthy: a magic
+		// packet cannot help it, and the failure penalty already
+		// steers traffic away (section 32.2).
+		if d.backendServiceDown(name, mode) {
+			d.logf("WAKE-AHEAD-SKIP backend=%s mode=%s reason=service-down", name, modeName)
 			continue
 		}
 		if err := sendMagicFn(b.MAC, b.WOLBroadcasts); err != nil {
@@ -114,13 +120,18 @@ func (d *Dispatcher) wakeAhead(modeName string) {
 	}
 }
 
-// waker coalesces wake attempts per backend.
+// waker coalesces wake attempts per backend and remembers when the
+// last attempt finished, so repeat requests can skip another full
+// wake wait (section 32.1).
 type waker struct {
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	mu       sync.Mutex
+	locks    map[string]*sync.Mutex
+	lastWake map[string]time.Time
 }
 
-func newWaker() *waker { return &waker{locks: map[string]*sync.Mutex{}} }
+func newWaker() *waker {
+	return &waker{locks: map[string]*sync.Mutex{}, lastWake: map[string]time.Time{}}
+}
 
 func (w *waker) lockFor(name string) *sync.Mutex {
 	w.mu.Lock()
@@ -133,24 +144,93 @@ func (w *waker) lockFor(name string) *sync.Mutex {
 	return l
 }
 
+// noteWake records that a wake attempt for name finished (success or
+// failure) at at.
+func (w *waker) noteWake(name string, at time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.lastWake[name] = at
+}
+
+// recentlyWoken reports whether a wake attempt for name finished less
+// than cooldown ago.
+func (w *waker) recentlyWoken(name string, now time.Time, cooldown time.Duration) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	at, ok := w.lastWake[name]
+	return ok && now.Sub(at) < cooldown
+}
+
+// wakeCooldown is how long after a completed wake attempt a repeat
+// request may not start another one. One wake cycle per wake timeout
+// keeps repeated traffic to a dead backend from re-blocking for the
+// full timeout on every request (section 32.1).
+func (d *Dispatcher) wakeCooldown() time.Duration {
+	if d.cfg.WakeTimeoutDur > 0 {
+		return d.cfg.WakeTimeoutDur
+	}
+	return 150 * time.Second
+}
+
+// serviceDownWindow is the failure window over which a recorded
+// service-down observation suppresses magic packets (section 32.2).
+func (d *Dispatcher) serviceDownWindow(mode ModeCfg) time.Duration {
+	if policy, ok := mode.autoPolicy(); ok && policy.FailureWindowSec > 0 {
+		return time.Duration(policy.FailureWindowSec * float64(time.Second))
+	}
+	return time.Duration(defaultFailureWindowSec * float64(time.Second))
+}
+
+// backendServiceDown reports whether the failure tracker holds a
+// recent upstream-error observation for name: the machine answered,
+// so it is up and only its service is unhealthy.
+func (d *Dispatcher) backendServiceDown(name string, mode ModeCfg) bool {
+	if d.failures == nil {
+		return false
+	}
+	return d.failures.serviceDownWithin(name, time.Now(), d.serviceDownWindow(mode))
+}
+
 // ensureUp returns true when the backend is answering. When it is down,
 // it wakes it only if the backend has a MAC and the mode allows waking
-// (SPEC.md section 5.2); otherwise it returns false immediately.
+// (SPEC.md section 5.2); otherwise it returns false immediately. A
+// recent completed wake attempt suppresses a repeat attempt for one
+// wake timeout (section 32.1), and a service-down observation
+// suppresses magic packets entirely (section 32.2).
 func (d *Dispatcher) ensureUp(name string, mode ModeCfg) bool {
 	b := d.cfg.Backends[name]
-	probe := &http.Client{Timeout: 2 * time.Second}
-	if reachable(probe, b) {
+	if reachable(d.probeClient, b) {
 		return true
 	}
 	if b.MAC == "" || !mode.Wake {
 		return false
 	}
+	// Fail promptly when the machine is known to be up with an
+	// unhealthy service: waking cannot help, and the failure
+	// penalty steers auto traffic away.
+	if d.backendServiceDown(name, mode) {
+		d.logf("WAKE-SKIP backend=%s reason=service-down", name)
+		return false
+	}
 	lock := d.waker.lockFor(name)
 	lock.Lock()
 	defer lock.Unlock()
-	if reachable(probe, b) {
+	if reachable(d.probeClient, b) {
 		return true
 	}
+	// Re-check under the lock: a peer may have recorded service-down
+	// or completed a wake while this request waited.
+	if d.backendServiceDown(name, mode) {
+		d.logf("WAKE-SKIP backend=%s reason=service-down", name)
+		return false
+	}
+	if d.waker.recentlyWoken(name, time.Now(), d.wakeCooldown()) {
+		d.logf("WAKE-SKIP backend=%s reason=cooldown", name)
+		return false
+	}
+	// Record the attempt when it ends (not when it starts) so that
+	// requests that waited on this wake see the cooldown too.
+	defer d.waker.noteWake(name, time.Now())
 	d.logf("WAKE backend=%s mac=%s", name, b.MAC)
 	deadline := time.Now().Add(d.cfg.WakeTimeoutDur)
 	lastSent := time.Time{}
@@ -163,7 +243,7 @@ func (d *Dispatcher) ensureUp(name string, mode ModeCfg) bool {
 			lastSent = time.Now()
 		}
 		time.Sleep(5 * time.Second)
-		if reachable(&http.Client{Timeout: 3 * time.Second}, b) {
+		if reachable(d.wakeProbeClient, b) {
 			d.logf("WAKE-OK backend=%s", name)
 			return true
 		}

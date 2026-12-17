@@ -171,7 +171,8 @@ Then point any OpenAI-compatible client at
 ./gondola health
 ```
 
-Or over HTTP: `GET|POST /mode`, `GET /modes`, `GET /health`.
+Or over HTTP: `GET|POST /mode`, `GET /modes`, `GET /health`,
+`GET /metrics` (bounded auto-decision aggregates and failure penalties).
 
 ## Endpoints
 

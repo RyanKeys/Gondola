@@ -4,6 +4,54 @@ All notable changes to gondola are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions match the
 `version` constant in the code and the GitHub release tags.
 
+## [0.19.0] — 2026-12-17
+
+### Added
+
+- **Failure-aware auto routing** (SPEC §26.4): the auto scorer's
+  expected-time formula gains a fifth term — `failure`. Gondola
+  records per-backend routing failures (connect failures and
+  upstream 5xx) in a sliding window; each failure inside the
+  window adds a penalty that decays linearly to zero as it ages
+  out, so a recently-failed backend is steered around and then
+  gradually re-admitted as it recovers. Two new auto-policy
+  knobs, `failure_window_sec` (default 90) and
+  `failure_penalty_sec` (default 120), validated like the other
+  penalty overrides; every candidate's `fail=` term and failure
+  count print in the AUTO/SHADOW lines.
+- **Auto decision metrics** (SPEC §33): `GET /metrics` returns
+  bounded aggregates over the most recent 500 auto decisions —
+  steering-agreement rate, steered count, average decision
+  latency, per-backend chosen counts — plus the current decayed
+  failure penalty, contributing failure count, and service-down
+  observation for every configured backend. The ring records no
+  request bodies and never influences routing; the endpoint is
+  open like `/health`, not part of the `/admin/*` token surface.
+- **Wake efficiency** (SPEC §32): wake attempts are throttled by
+  a per-backend cooldown — a request that finds a backend still
+  down within one wake timeout of the last completed attempt
+  fails promptly instead of re-sending magic packets and
+  re-blocking for the full timeout — and a backend with a recent
+  upstream-5xx (service-down) observation is never magic-packeted
+  at all, on either the on-demand or wake-ahead path, because the
+  machine is already awake and only its service is unhealthy.
+  Reachability probes use shared bounded HTTP clients.
+
+### Changed
+
+- **One shared output prior, one accounting**: candidates no
+  longer price a request with their own backend+model output
+  prior — per-backend histories are selection-biased (a backend
+  that historically received short turns appeared to generate
+  fewer tokens). All candidates, and §30 admission, now share
+  the largest trusted p90 among the backend+model pairs that
+  could serve the request, so scoring and admission can never
+  disagree about a request's size. Routing reservations are
+  atomic with live scoring: a routed request is visible to
+  concurrent decisions (including while it waits for admission),
+  and Gondola's own in-flight counts are refreshed on every
+  signal snapshot, never served from the 10 s cache.
+
 ## [0.18.0] — 2026-12-10
 
 ### Added
