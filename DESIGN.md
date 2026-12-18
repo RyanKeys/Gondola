@@ -69,8 +69,8 @@ one says so.
   headers to backends verbatim. Gondola is a transparent router,
   not a sanitizing gateway. Deployments that need header
   isolation should terminate clients at a gateway in front of it.
-- **Discovery** scans the local subnet for Ollama-shaped
-  services. It runs only when the operator invokes it.
+- **Discovery** scans the local subnet for services answering
+  the Ollama API. It runs only when the operator invokes it.
 
 ## Accepted tradeoffs
 
@@ -89,10 +89,10 @@ one says so.
 
 The seams an integrator actually touches:
 
-- **Backends are data.** Any Ollama node works out of the box.
-  Any endpoint that speaks OpenAI chat completions works by
-  setting the backend's `dialect` to `openai` (plus its key and
-  context size). Roles map to per-backend model overrides, so a
+- **Backends are data.** Any node speaking a supported dialect
+  works: the Ollama API out of the box, and any endpoint that
+  speaks OpenAI chat completions by setting the backend's
+  `dialect` to `openai` (plus its key and context size). Roles map to per-backend model overrides, so a
   heterogeneous fleet presents one set of role names.
 - **Clients are unchanged.** Anything that speaks the Ollama API
   or OpenAI chat completions can point at gondola as-is. Role

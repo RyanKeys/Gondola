@@ -10,18 +10,11 @@ as the main example, then covers any other OpenAI-compatible client.
 
 ## Prerequisites
 
-- A llama.cpp router running on each GPU machine. Router mode
-  serves every GGUF in a models directory and loads models on
-  demand:
-
-  ```bash
-  llama serve --models-dir ~/models --host 0.0.0.0 --port 8080
-  ```
-
-  (`llama-server` accepts the same flags; `--models-preset` points
-  at an INI file with per-model settings and names, `--models-max`
-  caps how many models stay resident.) The router serves each model
-  under its preset name or file name — those are the model names
+- A backend running on each GPU machine: any inference engine
+  speaking one of gondola's supported dialects. Router-style
+  engines serve several models under stable names and load them
+  on demand; single-model engines serve the one model they were
+  started with. The model names the backend serves are the names
   the gondola config below uses.
 
 - Gondola running (see the README) with a config that defines your
@@ -30,11 +23,11 @@ as the main example, then covers any other OpenAI-compatible client.
 ```yaml
 backends:
   big-box:
-    url: http://192.168.1.50:8080   # llama.cpp router
+    url: http://192.168.1.50:8080   # the machine's backend
     dialect: openai
     default_model: qwen3-14b
   always-on:
-    url: http://192.168.1.60:8080   # llama.cpp router
+    url: http://192.168.1.60:8080   # the machine's backend
     dialect: openai
     default_model: qwen3-8b
 
@@ -213,7 +206,7 @@ meant to be a human decision; the token is what keeps them that way.
   the backend has a MAC configured; the first request just takes
   longer.
 - **Chat is the OpenAI-dialect path:** a backend declared
-  `dialect: openai` (a llama.cpp router) serves
+  `dialect: openai` (a router backend) serves
   `/v1/chat/completions` through gondola; other paths to it fail
   loudly instead of being silently mistranslated. Embeddings and
   the Ollama-native paths route as before when the serving backend

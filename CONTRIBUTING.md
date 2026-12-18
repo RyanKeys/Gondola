@@ -21,7 +21,7 @@ go test ./...
 ```
 
 All three must pass. New behavior needs tests; the routing core is
-pure, so routing changes can be tested without any Ollama backend
+pure, so routing changes can be tested without any live backend
 running.
 
 ## Shape of the project

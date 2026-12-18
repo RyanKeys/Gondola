@@ -205,6 +205,14 @@ type AutoCfg struct {
 	// ring served its configured default model within this window is
 	// credited with residency; zero means the documented default.
 	ResidencyCreditMinutes int `yaml:"residency_credit_minutes" json:"residency_credit_minutes,omitempty"`
+	// FailureWindowSec is the sliding window (seconds) over which
+	// recent routing failures count against a backend in auto
+	// scoring. Zero means the documented default.
+	FailureWindowSec float64 `yaml:"failure_window_sec" json:"failure_window_sec,omitempty"`
+	// FailurePenaltySec is the expected-time penalty (seconds)
+	// added per recent routing failure within the window. Zero
+	// means the documented default.
+	FailurePenaltySec float64 `yaml:"failure_penalty_sec" json:"failure_penalty_sec,omitempty"`
 }
 
 // Auto-policy defaults (section 26.4), applied by validation when a
@@ -226,6 +234,12 @@ const (
 	// ring's last completed response must be, in minutes, for an
 	// openai-dialect backend to be credited with residency.
 	defaultResidencyCreditMinutes = 60
+
+	// Failure-aware routing: recent backend failures penalize the
+	// scorer so unreachable backends are steered around. The
+	// penalty decays linearly over the window (per failure).
+	defaultFailureWindowSec  = 90.0
+	defaultFailurePenaltySec = 120.0
 
 	// Queue aging (section 30.2): the wait after which a queued
 	// request's effective priority class rises one step.
@@ -275,6 +289,12 @@ func (a AutoCfg) withDefaults() AutoCfg {
 	}
 	if a.ResidencyCreditMinutes == 0 {
 		a.ResidencyCreditMinutes = defaultResidencyCreditMinutes
+	}
+	if a.FailureWindowSec == 0 {
+		a.FailureWindowSec = defaultFailureWindowSec
+	}
+	if a.FailurePenaltySec == 0 {
+		a.FailurePenaltySec = defaultFailurePenaltySec
 	}
 	return a
 }
@@ -604,6 +624,9 @@ func (c *Config) validate() error {
 				}
 				if a.ResidencyCreditMinutes < 0 {
 					return fmt.Errorf("config: mode %q: auto residency_credit_minutes must not be negative", name)
+				}
+				if a.FailureWindowSec < 0 || a.FailurePenaltySec < 0 {
+					return fmt.Errorf("config: mode %q: auto failure_window_sec/failure_penalty_sec must not be negative", name)
 				}
 			}
 		default:

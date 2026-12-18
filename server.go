@@ -8,10 +8,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
-const version = "0.18.0"
+const version = "0.19.0"
 
 // statusClientClosedRequest is 499, the de-facto client-closed-
 // request code (nginx convention): the status recorded when the
@@ -32,9 +33,19 @@ type Dispatcher struct {
 	now      *inflightRegistry      // in-flight snapshot for /admin/now (status spec Part C)
 	admit    *admissionController   // per-backend token-budget admission queues (section 30)
 	sigCache signalCache            // shadow signal snapshots (section 26)
+	failures *failureTracker        // recent routing failures for auto scoring
+	metrics  *decisionMetrics       // bounded recent auto-decision aggregates (section 33)
 	serving  *servingTracker        // llama.cpp router serving state (section 28)
 	warm     *warmer                // warm residency loop state (section 24)
 	releases *modeExitReleases      // mode-exit release queue and traffic gates (section 29)
+	routeMu  sync.Mutex             // makes live auto scoring + queue reservation atomic
+
+	// probeClient and wakeProbeClient are reused for reachability
+	// probes instead of building a client per wake call (section
+	// 32.3). Both are bounded; the proxy client above stays
+	// unbounded.
+	probeClient     *http.Client
+	wakeProbeClient *http.Client
 }
 
 func NewDispatcher(cfg *Config) *Dispatcher {
@@ -47,10 +58,14 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 		groups:   buildGroups(cfg),
 		inflight: newInflightCounter(),
 		now:      newInflightRegistry(),
+		failures: newFailureTracker(),
+		metrics:  newDecisionMetrics(),
 		serving:  newServingTracker(cfg),
 		warm:     newWarmer(cfg),
 		releases: newModeExitReleases(cfg),
 	}
+	d.probeClient = &http.Client{Timeout: 2 * time.Second}
+	d.wakeProbeClient = &http.Client{Timeout: 3 * time.Second}
 	d.admit = newAdmissionController(cfg, d.inflight, d.now)
 	d.admit.logf = d.logf
 	d.releases.kick = func() { go d.releaseTick() }
@@ -66,6 +81,125 @@ func NewDispatcher(cfg *Config) *Dispatcher {
 
 func (d *Dispatcher) logf(format string, args ...any) {
 	fmt.Printf("[%s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+}
+
+// failoverAfterError attempts one failover after a pre-response forwarding
+// failure on a live-auto route. It returns true if it handled the response.
+func (d *Dispatcher) failoverAfterError(w http.ResponseWriter, r *http.Request, modeName, model, role string, inTok, outCap int, path string, raw []byte, preview string, t0 time.Time, cls *classification, prioClass priorityClass, clampFired bool, clampCap, clampClientCap int, failed Decision, reason string) bool {
+	modeNameCur, mode := d.modes.Current()
+	policy, isAuto := mode.autoPolicy()
+	if !isAuto || r.Header.Get("X-Backend") != "" {
+		return false
+	}
+	// Re-score excluding the failed backend.
+	priors := d.outputPriors(policy)
+	sigs := d.withResidencyCredit(d.snapshotSignals(), policy)
+	sigs = d.applyFailurePenalties(sigs, policy)
+	if s, ok := sigs[failed.Backend]; ok {
+		s.Up = false
+		s.FailurePenaltySec += policy.FailurePenaltySec
+		s.RecentFailures++
+		sigs[failed.Backend] = s
+	}
+	liveDec := d.cfg.liveAutoDecision(mode, model, role, outCap, priors, sigs)
+	alt, steered := decisionFromAuto(liveDec, failed, model)
+	if !steered || alt.Backend == "" || alt.Backend == failed.Backend {
+		return false
+	}
+	// Bounded one-shot retry: forward to alternate backend with a fresh
+	// request body. This is a best-effort failover; admission/inflight were
+	// already accounted for the original backend in the caller.
+	d.logf("FAILOVER mode=%s model=%s from=%s to=%s reason=%q", modeNameCur, model, failed.Backend, alt.Backend, reason)
+	bcfg := d.cfg.Backends[alt.Backend]
+	if bcfg.IsOpenAI() && path != "/v1/chat/completions" {
+		return false
+	}
+	if bcfg.Group != "" {
+		unlock := d.lockGroup(alt.Backend)
+		defer unlock()
+		if err := d.ensureResident(alt.Backend); err != nil {
+			d.noteBackendFailure(alt.Backend)
+			return false
+		}
+	}
+	if !d.ensureUp(alt.Backend, mode) {
+		d.noteBackendFailure(alt.Backend)
+		return false
+	}
+	body := raw
+	if alt.Rewritten {
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err == nil {
+			m["model"] = alt.ServedModel
+			if nb, err := json.Marshal(m); err == nil {
+				body = nb
+			}
+		}
+	}
+	base := strings.TrimRight(bcfg.URL, "/")
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, base+path, bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	for k, vs := range r.Header {
+		lk := strings.ToLower(k)
+		if lk == "host" || lk == "content-length" || lk == "x-backend" || lk == "x-priority" {
+			continue
+		}
+		for _, v := range vs {
+			upReq.Header.Add(k, v)
+		}
+	}
+	if bcfg.IsOpenAI() && bcfg.APIKey != "" {
+		upReq.Header.Set("Authorization", "Bearer "+bcfg.APIKey)
+	}
+	upReq.ContentLength = int64(len(body))
+	resp, err := d.client.Do(upReq)
+	if err != nil {
+		d.noteBackendFailure(alt.Backend)
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		d.noteBackendFailure(alt.Backend)
+		d.noteBackendServiceDown(alt.Backend)
+		// drain body
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return false
+	}
+	ttfbMs := time.Since(t0).Milliseconds()
+	d.logf("ROUTE mode=%s model=%s -> %s path=%s status=%d ttfb_ms=%d (failover from %s)",
+		modeName, model, alt.Backend, path, resp.StatusCode, ttfbMs, failed.Backend)
+	entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: alt.ServedModel, Backend: alt.Backend, Path: path, Status: resp.StatusCode, Rewritten: alt.Rewritten, Ms: ttfbMs, Input: preview, Detail: "failover from " + failed.Backend})
+	autoLine, autoActivity := formatAuto(modeName, autoRequest{Requested: model, Role: role, EstInputTokens: inTok, EstOutputTokens: outCap, OutputPrior: priors}, liveDec, alt, steered)
+	d.logf("%s", autoLine)
+	d.activity.setShadow(entryID, autoActivity)
+	for k, vs := range resp.Header {
+		lk := strings.ToLower(k)
+		if lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
+			continue
+		}
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return true
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if rerr != nil {
+			return true
+		}
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -92,6 +226,7 @@ func (d *Dispatcher) Routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"version": version, "mode": mode})
 	})
 	mux.HandleFunc("GET /health", d.handleHealth)
+	mux.HandleFunc("GET /metrics", d.handleMetrics)
 	mux.HandleFunc("GET /mode", d.handleModeGet)
 	mux.HandleFunc("POST /mode", d.handleModePost)
 	mux.HandleFunc("GET /modes", d.handleModes)
@@ -321,7 +456,16 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	// unreachable backend fails loudly with no fallback.
 	var autoLine, autoActivity string
 	liveAuto := false
+	reserved := ""
+	defer func() {
+		if reserved != "" {
+			d.inflight.unreserve(reserved)
+		}
+	}()
 	if _, isAuto := mode.autoPolicy(); isAuto && r.Header.Get("X-Backend") == "" {
+		// Serialize only scoring and reservation, never generation
+		// or admission waiting: the next decision must see this one.
+		d.routeMu.Lock()
 		liveAuto = true
 		policy, _ := mode.autoPolicy()
 		// Section 26.11a: the request's cap is only a ceiling; the
@@ -333,10 +477,28 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 			EstInputTokens: inTok, EstOutputTokens: outCap,
 			OutputPrior: priors,
 		}
-		liveDec := d.cfg.liveAutoDecision(mode, routeModel, shadowRole, outCap, priors, d.withResidencyCredit(d.snapshotSignals(), policy))
+		sigs := d.withResidencyCredit(d.snapshotSignals(), policy)
+		sigs = d.applyFailurePenalties(sigs, policy)
+		start := time.Now()
+		liveDec := d.cfg.liveAutoDecision(mode, routeModel, shadowRole, outCap, priors, sigs)
+		latency := time.Since(start)
 		steeredDec, steered := decisionFromAuto(liveDec, dec, routeModel)
+		d.metrics.record(decisionRecord{
+			Mode: modeName, Requested: routeModel,
+			Backend: steeredDec.Backend, Model: steeredDec.ServedModel,
+			Agreed: !steered, Steered: steered,
+			FailureSec: chosenFailureSec(liveDec), Latency: latency,
+			Candidates: liveDec.Candidates, NoCandidate: liveDec.NoCandidate,
+			KeepActual: liveDec.KeepActual,
+		})
 		autoLine, autoActivity = formatAuto(modeName, liveReq, liveDec, steeredDec, steered)
 		dec = steeredDec
+		d.inflight.reserve(dec.Backend)
+		reserved = dec.Backend
+		d.routeMu.Unlock()
+	} else {
+		d.inflight.reserve(dec.Backend)
+		reserved = dec.Backend
 	}
 	shadowReq := autoRequest{
 		Requested: model, Role: shadowRole,
@@ -371,16 +533,16 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 	// copy loop below), and gone when this handler returns, on
 	// completion or client disconnect alike. Observation only.
 	// Admission (section 30.1): on a backend with a declared
-	// budget, the request is counted — in the section 26 counts
-	// and in the admission token sum — when it is ADMITTED, not
-	// when it is received; until then it waits in the admission
+	// budget, the request is in the section 26 counts from its
+	// routing reservation above, and enters the admission token
+	// sum when it is ADMITTED; until then it waits in the admission
 	// queue, visible here as a queued registry entry carrying its
 	// position. Backends without a budget skip the queue entirely
 	// and are counted at once, exactly as before section 30.
 	estSize := 0
 	budgeted := d.admit.budget(dec.Backend) > 0
 	if budgeted {
-		estSize = d.admissionEstimate(mode, dec.Backend, dec.ServedModel, inTok, outCap)
+		estSize = d.admissionEstimate(mode, routeModel, shadowRole, dec.Backend, dec.ServedModel, inTok, outCap)
 	}
 	if clampFired {
 		d.logf("CLAMP backend=%s model=%s class=background cap=%d client_cap=%d", dec.Backend, model, clampCap, clampClientCap)
@@ -414,8 +576,8 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		}, nowID)
 		if aerr != nil {
 			// Client cancelled while queued (sections 30.3
-			// and 30.4): the request was never counted,
-			// never proxied, and holds nothing — and the
+			// and 30.4): the deferred unreserve releases its
+			// routing count; it was never proxied — and the
 			// record says exactly that: a 499 route entry
 			// whose Ms is the wait, and no response entry,
 			// because there was no response. The client is
@@ -429,7 +591,8 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		if oversize {
 			d.logf("ADMIT-OVERSIZE backend=%s est_tokens=%d budget=%d", dec.Backend, estSize, d.admit.budget(dec.Backend))
 		}
-		d.inflight.inc(dec.Backend)
+		d.inflight.admitReserved(dec.Backend)
+		reserved = ""
 		defer d.inflight.dec(dec.Backend)
 		defer d.admit.release(dec.Backend, estSize)
 		// Preempt-by-abort plumbing (section 31.2): the admitted
@@ -446,7 +609,8 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		defer d.admit.unregisterGen(nowID)
 		proxyCtx = upCtx
 	} else {
-		d.inflight.inc(dec.Backend)
+		d.inflight.admitReserved(dec.Backend)
+		reserved = ""
 		defer d.inflight.dec(dec.Backend)
 	}
 	// Warm residency's traffic guard (section 24.7) watches real
@@ -500,6 +664,10 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		d.logf("ROUTE mode=%s model=%s -> %s FAILED (unreachable, wake allowed=%v)", modeName, model, dec.Backend, mode.Wake)
 		entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "backend unreachable", Input: preview})
 		recordVerdict(entryID)
+		d.noteBackendFailure(dec.Backend)
+		if d.failoverAfterError(w, r, modeName, model, shadowRole, inTok, outCap, path, raw, preview, t0, cls, prioClass, clampFired, clampCap, clampClientCap, dec, "backend unreachable") {
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "backend unreachable: " + dec.Backend})
 		return
 	}
@@ -559,7 +727,30 @@ func (d *Dispatcher) proxy(w http.ResponseWriter, r *http.Request, path string) 
 		d.logf("ROUTE mode=%s model=%s -> %s CONNECT-FAIL %v", modeName, model, dec.Backend, err)
 		entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: http.StatusBadGateway, Rewritten: dec.Rewritten, Ms: time.Since(t0).Milliseconds(), Detail: "backend connect failed", Input: preview})
 		recordVerdict(entryID)
+		d.noteBackendFailure(dec.Backend)
+		if d.failoverAfterError(w, r, modeName, model, shadowRole, inTok, outCap, path, raw, preview, t0, cls, prioClass, clampFired, clampCap, clampClientCap, dec, "backend connect failed") {
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "backend connect failed"})
+		return
+	}
+	// Pre-response 5xx from backend is treated as forwarding failure:
+	// record/penalize and attempt one bounded failover before streaming.
+	if resp.StatusCode >= 500 {
+		ttfbMs := time.Since(t0).Milliseconds()
+		d.logf("ROUTE mode=%s model=%s -> %s path=%s status=%d ttfb_ms=%d (upstream 5xx)", modeName, model, dec.Backend, path, resp.StatusCode, ttfbMs)
+		entryID := d.activity.add(activityEntry{Kind: "route", Mode: modeName, Requested: model, Served: dec.ServedModel, Backend: dec.Backend, Path: path, Status: resp.StatusCode, Rewritten: dec.Rewritten, Ms: ttfbMs, Detail: "backend 5xx", Input: preview})
+		recordVerdict(entryID)
+		d.noteBackendFailure(dec.Backend)
+		d.noteBackendServiceDown(dec.Backend)
+		// drain then close so failover can make a new request cleanly
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if d.failoverAfterError(w, r, modeName, model, shadowRole, inTok, outCap, path, raw, preview, t0, cls, prioClass, clampFired, clampCap, clampClientCap, dec, "backend 5xx") {
+			return
+		}
+		// No failover possible: replay the 5xx as a plain error response.
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "backend error", "status": resp.StatusCode})
 		return
 	}
 	defer resp.Body.Close()

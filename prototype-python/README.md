@@ -1,5 +1,10 @@
 # ollama-dispatcher
 
+> **Historical prototype.** This Python prototype targeted Ollama
+> directly and is superseded by the Go implementation in the
+> repository root, which is engine-agnostic. Kept as a record;
+> nothing here describes the current system.
+
 A mode-aware routing proxy for **two Ollama machines**: an always-on
 **primary** (a home server) and a **secondary** that sleeps when idle (a
 gaming PC), woken over Wake-on-LAN only when a request actually needs it.

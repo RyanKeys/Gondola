@@ -276,10 +276,10 @@ func TestAdmissionEstimate(t *testing.T) {
 	_, mode := d.modes.Current()
 	// No history: the cap stands when present; the 512 fallback
 	// stands when it is not (section 26.11a behaviour, reused).
-	if got := d.admissionEstimate(mode, "box", "named-model", 100, 34000); got != 34100 {
+	if got := d.admissionEstimate(mode, "named-model", "", "box", "named-model", 100, 34000); got != 34100 {
 		t.Fatalf("estimate with cap, no history = %d, want 34100", got)
 	}
-	if got := d.admissionEstimate(mode, "box", "named-model", 100, 0); got != 612 {
+	if got := d.admissionEstimate(mode, "named-model", "", "box", "named-model", 100, 0); got != 612 {
 		t.Fatalf("estimate with no cap, no history = %d, want 612", got)
 	}
 	// With a trusted prior (~100 measured tokens), the 34000 cap
@@ -289,7 +289,7 @@ func TestAdmissionEstimate(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		d.activity.add(activityEntry{Kind: "response", Backend: "box", Served: "named-model", EvalCount: 100})
 	}
-	if got := d.admissionEstimate(mode, "box", "named-model", 100, 34000); got != 200 {
+	if got := d.admissionEstimate(mode, "named-model", "", "box", "named-model", 100, 34000); got != 200 {
 		t.Fatalf("estimate with prior = %d, want 200 (cap demoted to ceiling)", got)
 	}
 }
