@@ -1,10 +1,8 @@
 # gondola example configuration (SPEC.md section 4).
 # Two backends: an always-on primary and a wakeable secondary.
-# Both are llama.cpp routers (OpenAI dialect, section 23) — each
-# machine runs e.g.:
-#   llama serve --models-dir ~/models --host 0.0.0.0 --port 8080
-# and serves every GGUF in its models directory under its preset
-# name or file name; those names are the model names used below.
+# Both are router backends (OpenAI dialect, section 23): each
+# machine runs an engine that serves its models under stable
+# names; those names are the model names used below.
 
 backends:
   primary:
@@ -52,7 +50,7 @@ backends:
   #   url: http://192.168.1.30:11434
   #   default_model: qwen3:8b
 
-# Serving parameters (section 28): a llama.cpp router backend
+# Serving parameters (section 28): a router backend
 # may declare the per-model spawn parameters gondola desires.
 # Gondola renders them into the router's presets file, applies
 # them explicitly from the console or POST /admin/serving/apply

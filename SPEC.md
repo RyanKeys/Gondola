@@ -1,6 +1,6 @@
 # gondola — Specification v0.1 
 
-A mode-aware routing proxy for multiple Ollama machines, written in Go as a
+A mode-aware routing proxy for multiple local inference machines, written in Go as a
 single static binary. A client points at one endpoint; the dispatcher decides,
 per request, which PC/GPU serves it — waking that machine over Wake-on-LAN
 when the active mode allows it.
@@ -10,6 +10,16 @@ The prototype's routing semantics are proven in production on a live fleet;
 this spec keeps those semantics, generalizes modes from four hard-coded names
 into configuration, and re-implements in Go for distribution (one binary, no
 runtime, runs comfortably on a Raspberry Pi).
+
+**Reading note (2026-12-17).** Sections are numbered in the order
+features were specified, and the early ones describe the v1 design,
+in which backends were Ollama only. That is no longer true: since
+§23 the dispatcher is engine-agnostic — a backend is any engine
+speaking a supported dialect (`ollama` or `openai`) — and later
+sections supersede the early ones wherever they disagree. Fleet
+examples inside dated sections (an engine, a machine, a measured
+number) are the record of the deployment at that section's date,
+not a statement about the current fleet.
 
 ---
 
@@ -23,7 +33,7 @@ Homelabs commonly have two classes of machine:
   operator model, wrong for heavy work;
 - a powerful machine (often a gaming PC) that should sleep most of the day.
 
-Neither Ollama nor OpenAI-compatible clients can express "use this machine
+Neither an inference engine nor its clients can express "use this machine
 when I'm home, that machine when I'm away, and never wake the gaming PC
 during a benchmark." The dispatcher holds that policy in one place: the
 **mode**.
@@ -43,7 +53,7 @@ during a benchmark." The dispatcher holds that policy in one place: the
 - Load balancing or round-robin between backends.
 - Putting a backend to sleep (the OS idle timer does that; the dispatcher
   only wakes).
-- Model downloads or management (pull/delete stay with Ollama directly).
+- Model downloads or management (pull/delete stay with the engine directly).
 - Multi-user auth on the proxy surface (see §10 for the admin surface).
 - A web UI. Mode switching is API/CLI only in v1.
 
@@ -51,7 +61,8 @@ during a benchmark." The dispatcher holds that policy in one place: the
 
 ## 2. Concepts
 
-**Backend** — one PC/GPU running Ollama. Declared in config with a name, a
+**Backend** — one PC/GPU running an inference engine that speaks a
+supported dialect (§23). Declared in config with a name, a
 base URL, an optional Wake-on-LAN MAC, a default model, and optional
 model-family prefixes that pin matching requests to it.
 
@@ -214,9 +225,10 @@ array is the union.
 ### 5.4 Backend interface (internal)
 
 Routing talks to backends through a small Go interface — base URL,
-reachability, tag list, and a proxied request — so a future non-Ollama
-backend (llama.cpp, vLLM) is an adapter, not a rewrite. v1 ships the
-Ollama adapter only.
+reachability, tag list, and a proxied request — so a non-Ollama
+backend is an adapter, not a rewrite. v1 shipped the Ollama adapter
+only; §23 added the openai adapter, and backends are engine-agnostic
+since.
 
 ---
 
@@ -324,7 +336,7 @@ bodies are ever logged.
 
 The dispatcher is a LAN tool: the proxy surface has no auth in v1
 and the docs must say plainly to bind it to trusted networks only, exactly
-as Ollama itself is deployed. The admin surface (`POST /mode`) accepts an
+as the backends themselves are deployed. The admin surface (`POST /mode`) accepts an
 optional `admin_token` (Bearer) when configured; the spec recommends
 setting one whenever the listen address leaves the loopback. Mode changes
 and token failures are logged.
@@ -843,7 +855,7 @@ settings alone only on the operator's word after Phase 1 evidence
 rollback. Non-goals: moving brain/utility/coder, multi-model
 Strata serving, Jarvis's Strata, embeddings through Strata.
 
-## 24. Warm residency (specified 2026-11-26; adapted to llama.cpp routers and built 2026-12-04)
+## 24. Warm residency (specified 2026-11-26; adapted to router backends and built 2026-12-04)
 
 Motivation: when a request routes to a model that is not
 currently loaded on a backend, the load dominates latency.
@@ -859,8 +871,8 @@ mutated, or delayed by this feature.
 
 Adaptation note: this section was first specified on
 2026-11-26 against Ollama backends (load-without-generating
-plus a keep-alive horizon). The fleet has since consolidated
-on llama.cpp routers (section 23's openai dialect), and the
+plus a keep-alive horizon). The fleet later consolidated
+on router backends (section 23's openai dialect), and the
 mechanism below is the router one. The deltas from the
 original draft are: residency is asserted through the
 router's own API instead of Ollama's (24.3); the dialect
@@ -886,7 +898,7 @@ that backend; existing configurations are unaffected.
 non-list value is a startup error with a clear message. A
 `warm` list on a backend that does not speak the openai
 dialect is also a startup error, not a silent no-op: v1
-warming works through the llama.cpp router API, and an
+warming works through the router API, and an
 Ollama backend's residency remains Ollama's own keep-alive
 business. Whether a named model exists on the backend
 cannot be known at startup — backends may be asleep, and
@@ -1348,7 +1360,7 @@ default when neither exists. Negative sample counts are a
 config error, as is a trust threshold above the window size.
 
 (b) Openai residency credit. Residency evidence came only from
-/api/ps, which openai-dialect backends (the llama.cpp routers)
+/api/ps, which openai-dialect backends (router backends)
 do not serve, so both fleet backends paid the 30 s cold-load
 penalty on every auto decision even with the model visibly hot.
 An openai-dialect backend that is up, and whose most recent
@@ -1468,7 +1480,7 @@ finalisation (section 20) is unchanged. In the console it is
 the receipt that closes the loop the route line opens: the
 measured outcome beside the section 26 estimate.
 
-## 28. Serving parameters — gondola-managed llama.cpp router settings (specified and built 2026-12-03)
+## 28. Serving parameters — gondola-managed router settings (specified and built 2026-12-03)
 
 Approved by Ryan 2026-12-03 with the draft's three open questions
 resolved as recommended: (1) apply is explicit-only, never a side
@@ -1476,7 +1488,8 @@ effect of saving settings; (2) `expected_min_ctx` is per-backend;
 (3) Anton's engine agent gains the `/preset` endpoint (28.11).
 Ships in v0.14.0.
 
-28.1 Problem. Both production backends are llama.cpp routers.
+28.1 Problem. Both production backends are routers whose
+spawn-time parameters live outside gondola.
 The parameters that decide whether serving actually works —
 context size, CPU-MoE split, KV cache type, GPU layers — are
 spawn-time settings set outside gondola: on Anton by a hand-kept
@@ -1802,7 +1815,7 @@ behaviour everywhere else is unchanged, including section
 
 29.7 Non-router backends. Unload is a router-API operation.
 An exiting backend of another dialect, or an openai backend
-whose `/models` proves it is not a llama.cpp router, gets one
+whose `/models` proves it is not a router, gets one
 loud activity note per mode exit (`RELEASE-UNSUPPORTED`, the
 section 24.9 pattern) and is otherwise skipped; the pending
 entry is dropped, so the tick never repeats the note.
@@ -2065,7 +2078,7 @@ client's context with a Gondola-held cancel, registered
 against the request's registry id for exactly its admitted
 lifetime; an abort is Gondola calling that cancel — from the
 backend's point of view an ordinary client disconnect, which
-is the mechanism llama.cpp already honours. Selection is
+is the mechanism router backends already honour. Selection is
 deterministic: candidates are the backend's in-flight
 generations (prefill included) whose declared class is
 background; a candidate qualifies only if freeing its
